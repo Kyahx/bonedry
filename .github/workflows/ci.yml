@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-and-wasm-parity:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust + wasm32 target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Run full Rust workspace tests
+        run: cargo test --workspace --release
+
+      - name: Verify minimal core-only CLI compiles (--no-default-features)
+        run: cargo check --release -p bonedry-cli --no-default-features
+
+      - name: Build Native CLI & WASM cdylib (path-remapped)
+        run: |
+          RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$GITHUB_WORKSPACE=/src" cargo build --release -p bonedry-cli
+          RUSTFLAGS="--remap-path-prefix=$HOME=/home --remap-path-prefix=$GITHUB_WORKSPACE=/src" cargo build --release --target wasm32-unknown-unknown -p bonedry-wasm
+          cp target/wasm32-unknown-unknown/release/bonedry_wasm.wasm npm/wasm/bonedry.wasm
+
+      - name: Run npm package smoke test
+        working-directory: npm
+        run: npm test
+
+      - name: Enforce <= 5 MB binary size budget
+        run: |
+          NATIVE_BYTES=$(stat -c%s target/release/bonedry)
+          WASM_BYTES=$(stat -c%s npm/wasm/bonedry.wasm)
+          echo "Native binary: ${NATIVE_BYTES} bytes"
+          echo "WASM binary:   ${WASM_BYTES} bytes"
+          test "${NATIVE_BYTES}" -le 5242880
+          test "${WASM_BYTES}" -le 5242880
+
+      - name: Verify Native vs WASM byte-for-byte parity across examples
+        run: |
+          mkdir -p /tmp/bd_native /tmp/bd_wasm
+          for ex in four_bar ik_robot_arm biped_walk rootcause_oak_wind; do
+            ./target/release/bonedry eval --strict examples/${ex}.bd \
+              --out /tmp/bd_native/${ex}.png \
+              --out /tmp/bd_native/${ex}.glb \
+              --out /tmp/bd_native/${ex}.mjcf \
+              --out /tmp/bd_native/${ex}.urdf \
+              --out /tmp/bd_native/${ex}.usda > /dev/null
+            node npm/bin/bonedry.mjs eval --strict examples/${ex}.bd \
+              --out /tmp/bd_wasm/${ex}.png \
+              --out /tmp/bd_wasm/${ex}.glb \
+              --out /tmp/bd_wasm/${ex}.mjcf \
+              --out /tmp/bd_wasm/${ex}.urdf \
+              --out /tmp/bd_wasm/${ex}.usda > /dev/null
+            for ext in png mjcf urdf usda; do
+              cmp -s /tmp/bd_native/${ex}.${ext} /tmp/bd_wasm/${ex}.${ext}
+            done
+            test "$(stat -c%s /tmp/bd_native/${ex}.glb)" -eq "$(stat -c%s /tmp/bd_wasm/${ex}.glb)"
+          done
+          echo "ALL NATIVE vs WASM PARITY CHECKS PASSED BYTE-FOR-BYTE!"

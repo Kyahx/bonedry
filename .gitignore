@@ -1,0 +1,6 @@
+/target/
+npm/node_modules/
+node_modules/
+*.tgz
+*.log
+.DS_Store

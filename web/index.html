@@ -1,0 +1,1011 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>BoneDry — Pure-Rust WASM Rigging &amp; Kinematics Playground</title>
+  <style>
+    @font-face {
+      font-family: "OpenMono";
+      src: url("./fonts/OpenMono-Regular.woff2") format("woff2");
+      font-weight: 400;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "OpenMono";
+      src: url("./fonts/OpenMono-Medium.woff2") format("woff2");
+      font-weight: 500;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "OpenMono";
+      src: url("./fonts/OpenMono-SemiBold.woff2") format("woff2");
+      font-weight: 600;
+      font-style: normal;
+      font-display: swap;
+    }
+    @font-face {
+      font-family: "OpenMono";
+      src: url("./fonts/OpenMono-Bold.woff2") format("woff2");
+      font-weight: 700;
+      font-style: normal;
+      font-display: swap;
+    }
+
+    :root {
+      --bg: #060607;
+      --surface-1: #0b0b0d;
+      --surface-2: #111114;
+      --surface-3: #18191e;
+      --border: #202126;
+      --border-strong: #34363e;
+      --text: #f2f3f5;
+      --text-secondary: #a2a6ae;
+      --text-muted: #6a6e78;
+      --accent: #eea84c;
+      --accent-hover: #f5b762;
+      --accent-ink: #08080a;
+      --mint: #6ed68a;
+      --teal: #7cc6e0;
+      --coral: #ee5e56;
+      --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
+      --mono: "OpenMono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", system-ui, sans-serif;
+    }
+
+    *, *::before, *::after { box-sizing: border-box; }
+
+    ::selection {
+      background: rgba(240, 164, 72, 0.28);
+      color: var(--text);
+    }
+
+    html, body {
+      margin: 0;
+      height: 100%;
+      background: var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      -webkit-font-smoothing: antialiased;
+      text-rendering: optimizeLegibility;
+    }
+
+    body {
+      display: flex;
+      flex-direction: column;
+      min-height: 100vh;
+    }
+
+    /* Custom subtle scrollbars */
+    ::-webkit-scrollbar { width: 8px; height: 8px; }
+    ::-webkit-scrollbar-track { background: transparent; }
+    ::-webkit-scrollbar-thumb {
+      background: var(--border);
+      border-radius: 999px;
+      border: 2px solid transparent;
+      background-clip: content-box;
+    }
+    ::-webkit-scrollbar-thumb:hover { background: var(--border-strong); background-clip: content-box; }
+
+    /* Focus rings */
+    :focus-visible {
+      outline: 2px solid var(--accent);
+      outline-offset: 2px;
+    }
+
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 16px;
+      padding: 10px 18px;
+      background: var(--surface-1);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    .brand-mark {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+    }
+
+    .brand h1 {
+      margin: 0;
+      font-family: var(--mono);
+      font-size: 15px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      color: var(--text);
+    }
+
+    .wasm-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text-secondary);
+      font-variant-numeric: tabular-nums;
+      padding-left: 12px;
+      border-left: 1px solid var(--border);
+    }
+
+    .status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      background: var(--text-muted);
+      transition: background-color 180ms ease;
+    }
+    .status-dot.ready { background: var(--mint); }
+    .status-dot.error { background: var(--coral); }
+
+    .toolbar {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+
+    select, button, label.btn {
+      display: inline-flex;
+      align-items: center;
+      gap: 7px;
+      font-family: var(--sans);
+      font-size: 13px;
+      font-weight: 500;
+      line-height: 1;
+      height: 34px;
+      padding: 0 12px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-2);
+      color: var(--text);
+      cursor: pointer;
+      user-select: none;
+      transition: transform 150ms var(--ease-out), background-color 150ms ease, border-color 150ms ease, color 150ms ease;
+    }
+
+    select {
+      padding-right: 28px;
+      appearance: none;
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%23a8b5cf' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+      background-repeat: no-repeat;
+      background-position: right 10px center;
+    }
+
+    button:active:not(:disabled),
+    label.btn:active {
+      transform: scale(0.97);
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      select:hover,
+      button:hover:not(:disabled),
+      label.btn:hover {
+        border-color: var(--border-strong);
+        background: var(--surface-3);
+      }
+      button.primary:hover:not(:disabled) {
+        background: var(--accent-hover);
+        border-color: var(--accent-hover);
+      }
+    }
+
+    button.primary {
+      background: var(--accent);
+      border-color: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 600;
+    }
+
+    button:disabled {
+      opacity: 0.42;
+      cursor: not-allowed;
+    }
+
+    .kbd {
+      font-family: var(--mono);
+      font-size: 11px;
+      padding: 2px 5px;
+      border-radius: 4px;
+      background: rgba(13, 16, 22, 0.22);
+      color: inherit;
+    }
+
+    main {
+      display: grid;
+      grid-template-columns: minmax(360px, 44%) 1fr;
+      flex: 1;
+      min-height: 0;
+    }
+
+    @media (max-width: 920px) {
+      main { grid-template-columns: 1fr; }
+      .pane { border-right: none; border-bottom: 1px solid var(--border); }
+    }
+
+    .pane {
+      display: flex;
+      flex-direction: column;
+      border-right: 1px solid var(--border);
+      min-height: 0;
+    }
+    .pane:last-child { border-right: none; }
+
+    .pane-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      padding: 8px 16px;
+      background: var(--surface-1);
+      border-bottom: 1px solid var(--border);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    .pane-head-meta {
+      font-family: var(--mono);
+      font-size: 11.5px;
+      color: var(--text-muted);
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Code editor with synchronized line-number gutter */
+    .editor-shell {
+      display: grid;
+      grid-template-columns: 44px 1fr;
+      flex: 1;
+      min-height: 360px;
+      background: #08080a;
+      overflow: hidden;
+    }
+
+    .gutter {
+      padding: 16px 8px 16px 0;
+      text-align: right;
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.65;
+      color: #464952;
+      background: #060607;
+      border-right: 1px solid #18191e;
+      user-select: none;
+      overflow: hidden;
+      font-variant-numeric: tabular-nums;
+    }
+
+    textarea#editor {
+      width: 100%;
+      height: 100%;
+      resize: none;
+      border: none;
+      outline: none;
+      padding: 16px;
+      background: transparent;
+      color: #e2e9f7;
+      caret-color: var(--accent);
+      font-family: var(--mono);
+      font-size: 12.5px;
+      line-height: 1.65;
+      tab-size: 2;
+      white-space: pre;
+      overflow: auto;
+    }
+
+    .workspace {
+      padding: 16px;
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      overflow: auto;
+    }
+
+    .viewport-stage {
+      position: relative;
+      background: #090c12;
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 10px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      min-height: 260px;
+      aspect-ratio: 16 / 6.3;
+    }
+
+    .viewport-stage img {
+      max-width: 100%;
+      max-height: 100%;
+      height: auto;
+      border-radius: 6px;
+      display: block;
+      transition: opacity 180ms var(--ease-out), filter 180ms var(--ease-out);
+    }
+
+    .viewport-stage img.swapping {
+      opacity: 0.72;
+      filter: blur(2px);
+    }
+
+    /* Telemetry strip */
+    .telemetry-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(112px, 1fr));
+      gap: 8px;
+    }
+
+    .metric {
+      padding: 9px 11px;
+      border-radius: 10px;
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+
+    .metric-label {
+      font-size: 11px;
+      color: var(--text-muted);
+      font-weight: 500;
+    }
+
+    .metric-value {
+      font-family: var(--mono);
+      font-size: 13px;
+      font-weight: 600;
+      color: var(--text);
+      font-variant-numeric: tabular-nums;
+    }
+
+    .metric.ok .metric-value { color: var(--mint); }
+    .metric.warn .metric-value { color: var(--accent); }
+    .metric.err .metric-value { color: var(--coral); }
+
+    /* Export bar */
+    .export-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+      flex-wrap: wrap;
+    }
+
+    .export-group {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+    }
+
+    .export-btn {
+      height: 31px;
+      padding: 0 10px;
+      font-family: var(--mono);
+      font-size: 12px;
+      font-weight: 500;
+      border-radius: 7px;
+      color: var(--text-secondary);
+    }
+
+    .export-btn svg {
+      color: var(--text-muted);
+      transition: color 150ms ease;
+    }
+
+    @media (hover: hover) and (pointer: fine) {
+      .export-btn:hover:not(:disabled) { color: var(--text); }
+      .export-btn:hover:not(:disabled) svg { color: var(--accent); }
+    }
+
+    /* Collapsible telemetry JSON */
+    details.json-drawer {
+      background: var(--surface-1);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      overflow: hidden;
+    }
+
+    details.json-drawer summary {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 9px 12px;
+      font-size: 12px;
+      font-weight: 500;
+      color: var(--text-secondary);
+      cursor: pointer;
+      list-style: none;
+      user-select: none;
+    }
+    details.json-drawer summary::-webkit-details-marker { display: none; }
+
+    pre#console {
+      margin: 0;
+      padding: 12px;
+      border-top: 1px solid var(--border);
+      background: #0b0e15;
+      font-family: var(--mono);
+      font-size: 11.5px;
+      line-height: 1.55;
+      color: var(--text-secondary);
+      max-height: 220px;
+      overflow: auto;
+      white-space: pre-wrap;
+      font-variant-numeric: tabular-nums;
+    }
+
+    /* Full-window GLB drag-and-drop overlay */
+    .drop-overlay {
+      position: fixed;
+      inset: 14px;
+      z-index: 40;
+      border-radius: 14px;
+      border: 2px dashed var(--teal);
+      background: rgba(10, 13, 19, 0.88);
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      pointer-events: none;
+      opacity: 0;
+      transform: scale(0.98);
+      transition: opacity 160ms var(--ease-out), transform 160ms var(--ease-out);
+    }
+
+    .drop-overlay.visible {
+      opacity: 1;
+      transform: scale(1);
+    }
+
+    .drop-overlay p {
+      margin: 0;
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--text);
+    }
+    .drop-overlay span {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--teal);
+    }
+
+    /* Interruptible Sonner-style toast */
+    .toast-region {
+      position: fixed;
+      right: 18px;
+      bottom: 18px;
+      z-index: 50;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      pointer-events: none;
+    }
+
+    .toast {
+      display: inline-flex;
+      align-items: center;
+      gap: 9px;
+      padding: 10px 14px;
+      border-radius: 10px;
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+      font-size: 13px;
+      color: var(--text);
+      pointer-events: auto;
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      transition: opacity 200ms var(--ease-out), transform 220ms var(--ease-out);
+    }
+
+    @starting-style {
+      .toast {
+        opacity: 0;
+        transform: translateY(100%) scale(0.96);
+      }
+    }
+
+    .toast.leaving {
+      opacity: 0;
+      transform: translateY(40%) scale(0.97);
+    }
+
+    .toast-mono {
+      font-family: var(--mono);
+      font-size: 12px;
+      color: var(--text-secondary);
+    }
+
+    input[type="file"] { display: none; }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        transition-duration: 0.01ms !important;
+        animation-duration: 0.01ms !important;
+      }
+      button:active:not(:disabled),
+      label.btn:active {
+        transform: none;
+      }
+    }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <div class="brand-mark">
+        <svg width="24" height="18" viewBox="0 0 28 20" fill="none" aria-hidden="true">
+          <path d="M4 14L11 5L19 14L24 7" stroke="#58d4c4" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" />
+          <circle cx="4" cy="14" r="2.6" fill="#0a0d13" stroke="#f0a448" stroke-width="1.8" />
+          <circle cx="11" cy="5" r="2.4" fill="#0a0d13" stroke="#58d4c4" stroke-width="1.8" />
+          <circle cx="19" cy="14" r="2.4" fill="#0a0d13" stroke="#58d4c4" stroke-width="1.8" />
+          <circle cx="24" cy="7" r="2.6" fill="#0a0d13" stroke="#7ae08c" stroke-width="1.8" />
+        </svg>
+        <h1>BONEDRY</h1>
+      </div>
+      <div class="wasm-status">
+        <span class="status-dot" id="statusDot"></span>
+        <span id="wasmStatus">Loading WASM kernel…</span>
+      </div>
+    </div>
+
+    <div class="toolbar">
+      <select id="presetSelect" aria-label="Select rigging preset">
+        <option value="four_bar">4-Bar Closed-Loop XPBD</option>
+        <option value="ik_arm">SDLS 3-DOF Robot Arm</option>
+        <option value="biped">Organic Biped Walk (GVB + CoR)</option>
+        <option value="oak">RootCause Oak Wind Sway</option>
+        <option value="collision">Swept CCD Collision Lint</option>
+      </select>
+
+      <label class="btn" title="Mount a Forma or Hullyeah .glb (including UCX_* hulls)">
+        <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4" />
+          <polyline points="17 8 12 3 7 8" />
+          <line x1="12" y1="3" x2="12" y2="15" />
+        </svg>
+        Mount .glb
+        <input id="glbUpload" type="file" accept=".glb" />
+      </label>
+
+      <button id="runBtn" class="primary" disabled>
+        <svg width="13" height="13" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+          <polygon points="6 4 20 12 6 20 6 4" />
+        </svg>
+        Run
+        <span class="kbd">⌘↵</span>
+      </button>
+    </div>
+  </header>
+
+  <main>
+    <section class="pane" aria-label="BoneDry-Pipe script editor">
+      <div class="pane-head">
+        <span>BoneDry-Pipe Script</span>
+        <span class="pane-head-meta" id="mountedLabel">Z-up · meters · degrees · drop .glb anywhere</span>
+      </div>
+      <div class="editor-shell">
+        <div class="gutter" id="gutter" aria-hidden="true">1</div>
+        <textarea id="editor" spellcheck="false" autocomplete="off" autocapitalize="off" aria-label="BoneDry-Pipe code"></textarea>
+      </div>
+    </section>
+
+    <section class="pane" aria-label="Preview and export">
+      <div class="pane-head">
+        <span>8-Frame Contact Sheet</span>
+        <span class="pane-head-meta" id="timingLabel">Waiting for kernel…</span>
+      </div>
+
+      <div class="workspace">
+        <div class="viewport-stage">
+          <img id="previewImg" alt="8-frame isometric BoneDry contact sheet preview" />
+        </div>
+
+        <div class="telemetry-grid" id="statsBar" aria-live="polite"></div>
+
+        <div class="export-row">
+          <div class="export-group" id="exportBar">
+            <button class="export-btn" data-ext="png" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              .png
+            </button>
+            <button class="export-btn" data-ext="glb" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              .glb
+            </button>
+            <button class="export-btn" data-ext="mjcf" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              .mjcf
+            </button>
+            <button class="export-btn" data-ext="urdf" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              .urdf
+            </button>
+            <button class="export-btn" data-ext="usda" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              .usda
+            </button>
+            <button class="export-btn" data-ext="ue.glb" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              .ue.glb
+            </button>
+            <button class="export-btn" data-ext="godot.glb" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              .godot.glb
+            </button>
+            <button class="export-btn" data-ext="unity.glb" disabled>
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+              .unity.glb
+            </button>
+          </div>
+        </div>
+
+        <details class="json-drawer" open>
+          <summary>
+            <span>Eval &amp; Lint Telemetry (JSON)</span>
+            <span class="pane-head-meta" id="lintSummaryMeta">—</span>
+          </summary>
+          <pre id="console">Initializing pure-Rust WebAssembly kernel…</pre>
+        </details>
+      </div>
+    </section>
+  </main>
+
+  <div class="drop-overlay" id="dropOverlay" aria-hidden="true">
+    <p>Drop a Forma or Hullyeah .glb assembly</p>
+    <span>UCX_* convex hulls &amp; *_LOD meshes are attached automatically</span>
+  </div>
+
+  <div class="toast-region" id="toastRegion" aria-live="polite"></div>
+
+  <script type="module">
+    const PRESETS = {
+      four_bar: `// Exact 5-12-13 Grashof closed-loop 4-bar crank-rocker linkage (s+l = 0.36 < p+q = 0.44)
+asm = assembly()
+  | part_box("ground", size=(0.32, 0.04, 0.04), at=(0.12, 0, 0.02), color=(0.25, 0.28, 0.34))
+  | part_box("crank", size=(0.024, 0.024, 0.10), at=(0.0, 0, 0.09), color=(0.88, 0.36, 0.16))
+  | part_box("coupler", size=(0.26, 0.022, 0.022), at=(0.12, 0, 0.19), rot=(0, -22.619865, 0), color=(0.24, 0.62, 0.85))
+  | part_box("rocker", size=(0.024, 0.024, 0.20), at=(0.24, 0, 0.14), color=(0.32, 0.76, 0.42))
+
+rig = asm
+  | rig_from_parts(root="ground", name="four_bar_crank_rocker", density=2700)
+  | joint("j_crank", parent="ground", child="crank", type="hinge", anchor=(0.0, 0, 0.04), axis=(0, 1, 0))
+  | joint("j_coupler", parent="crank", child="coupler", type="hinge", anchor=(0.0, 0, 0.14), axis=(0, 1, 0))
+  | joint("j_rocker", parent="ground", child="rocker", type="hinge", anchor=(0.24, 0, 0.04), axis=(0, 1, 0))
+  | loop_connect("close_loop", a="coupler", anchor_a=(0.13, 0, 0), b="rocker", anchor_b=(0, 0, 0.10))
+
+clip = rig
+  | animate(name="crank_cycle", duration=2.0, fps=30, loop=true)
+  | actuate("j_crank", from=0, to=360, continuous=true)
+  | lint(swept_collision=false)`,
+
+      ik_arm: `// 3-DOF articulated robot arm tracking a closed 3D trajectory via Buss & Kim SDLS IK
+asm = assembly()
+  | part_cyl("base", r=0.10, h=0.06, at=(0, 0, 0.03), color=(0.22, 0.25, 0.30))
+  | part_box("shoulder", size=(0.06, 0.06, 0.24), at=(0, 0, 0.18), color=(0.86, 0.56, 0.18))
+  | part_box("elbow", size=(0.24, 0.05, 0.05), at=(0.12, 0, 0.30), color=(0.24, 0.58, 0.84))
+  | part_box("wrist", size=(0.14, 0.04, 0.04), at=(0.31, 0, 0.30), color=(0.82, 0.26, 0.22))
+
+rig = asm
+  | rig_from_parts(root="base", name="sdls_robot_arm", density=2700)
+  | joint("j_yaw", parent="base", child="shoulder", type="hinge", anchor=(0, 0, 0.06), axis=(0, 0, 1))
+  | joint("j_pitch", parent="shoulder", child="elbow", type="hinge", anchor=(0, 0, 0.30), axis=(0, 1, 0), range=(-120, 120))
+  | joint("j_wrist", parent="elbow", child="wrist", type="hinge", anchor=(0.24, 0, 0.30), axis=(0, 1, 0), range=(-110, 110))
+
+clip = rig
+  | animate(name="reach_arc", duration=2.0, fps=30, loop=true)
+  | ik_track("wrist", tip=(0.07, 0, 0), path=[(0.30, 0.0, 0.32), (0.24, 0.16, 0.40), (0.28, -0.14, 0.26), (0.30, 0.0, 0.32)])
+  | smooth(halflife=0.08)
+  | lint(swept_collision=false)`,
+
+      biped: `// Organic Geodesic Voxel skinned biped with CoR deformation & Overgrowth stride-wheel walk
+rig = biped_rig("hero", res=32, stiffness=0.55, cor=true, mode="cor")
+
+clip = rig
+  | animate(name="walk", duration=1.0, fps=30, loop=true)
+  | walk_cycle(speed=1.35, stride=0.68, step_height=0.11, bounce=0.04)
+  | lint(swept_collision=false, foot_slide=true, skin_collapse=true)`,
+
+      oak: `// RootCause-compatible branching oak tree with periodic harmonic wind sway
+rig = tree_rig("oak", res=28, stiffness=0.5, cor=true, mode="cor")
+
+clip = rig
+  | animate(name="breeze", duration=2.0, fps=30, loop=true)
+  | wind_sway(speed=5.5, gust_hz=0.5, dir=(1, 0.25, 0))
+  | lint(swept_collision=false)`,
+
+      collision: `// Intentional inter-part swept collision caught by Rotational Conservative Advancement
+asm = assembly()
+  | part_box("base", size=(0.40, 0.30, 0.06), at=(0, 0, 0.03), color=(0.25, 0.28, 0.34))
+  | part_box("arm", size=(0.34, 0.05, 0.05), at=(0.17, 0, 0.13), color=(0.86, 0.48, 0.16))
+  | part_box("post", size=(0.07, 0.07, 0.24), at=(0.0, 0.20, 0.14), color=(0.24, 0.62, 0.85))
+
+rig = asm
+  | rig_from_parts(root="base", name="collision_demo")
+  | joint("j_arm", parent="base", child="arm", type="hinge", anchor=(0, 0, 0.13), axis=(0, 0, 1))
+  | joint("j_post", parent="base", child="post", type="fixed")
+
+clip = rig
+  | animate(name="sweep_hit", duration=1.2, fps=30, loop=false)
+  | actuate("j_arm", from=0, to=120)
+  | lint(swept_collision=true)`
+    };
+
+    const encoder = new TextEncoder();
+    const decoder = new TextDecoder("utf-8");
+
+    const statusDot = document.getElementById("statusDot");
+    const wasmStatus = document.getElementById("wasmStatus");
+    const editor = document.getElementById("editor");
+    const gutter = document.getElementById("gutter");
+    const presetSelect = document.getElementById("presetSelect");
+    const runBtn = document.getElementById("runBtn");
+    const previewImg = document.getElementById("previewImg");
+    const statsBar = document.getElementById("statsBar");
+    const consoleEl = document.getElementById("console");
+    const timingLabel = document.getElementById("timingLabel");
+    const lintSummaryMeta = document.getElementById("lintSummaryMeta");
+    const mountedLabel = document.getElementById("mountedLabel");
+    const glbUpload = document.getElementById("glbUpload");
+    const dropOverlay = document.getElementById("dropOverlay");
+    const toastRegion = document.getElementById("toastRegion");
+    const exportBtns = [...document.querySelectorAll("#exportBar button")];
+
+    function syncGutter() {
+      const count = editor.value.split("\n").length;
+      let s = "";
+      for (let i = 1; i <= count; i++) s += i + "\n";
+      gutter.textContent = s;
+    }
+
+    editor.addEventListener("input", syncGutter);
+    editor.addEventListener("scroll", () => { gutter.scrollTop = editor.scrollTop; });
+    editor.value = PRESETS.four_bar;
+    syncGutter();
+
+    function toast(title, detail = "") {
+      const el = document.createElement("div");
+      el.className = "toast";
+      el.innerHTML = `<span>${title}</span>${detail ? `<span class="toast-mono">${detail}</span>` : ""}`;
+      toastRegion.appendChild(el);
+      let remaining = 2600;
+      let started = performance.now();
+      let timer = setTimeout(dismiss, remaining);
+
+      function dismiss() {
+        el.classList.add("leaving");
+        setTimeout(() => el.remove(), 220);
+      }
+
+      document.addEventListener("visibilitychange", () => {
+        if (document.hidden) {
+          clearTimeout(timer);
+          remaining -= performance.now() - started;
+        } else if (remaining > 0 && el.isConnected) {
+          started = performance.now();
+          timer = setTimeout(dismiss, remaining);
+        }
+      });
+    }
+
+    let wasm = null;
+    let lastPngUrl = null;
+    let lastPngBytes = null;
+
+    async function initWasm() {
+      const resp = await fetch("../npm/wasm/bonedry.wasm");
+      if (!resp.ok) throw new Error(`HTTP ${resp.status} loading ../npm/wasm/bonedry.wasm`);
+      const bytes = await resp.arrayBuffer();
+      const { instance } = await WebAssembly.instantiate(bytes, {});
+      const ex = instance.exports;
+      const sid = ex.bonedry_session_new();
+
+      const writeBytes = (u8) => {
+        const ptr = ex.bonedry_alloc(u8.length);
+        new Uint8Array(ex.memory.buffer, ptr, u8.length).set(u8);
+        return { ptr, len: u8.length };
+      };
+      const freeBytes = (h) => ex.bonedry_dealloc(h.ptr, h.len);
+      const readUtf8 = (ptr, len) => decoder.decode(new Uint8Array(ex.memory.buffer, ptr, len));
+      const readCopy = (ptr, len) => new Uint8Array(ex.memory.buffer.slice(ptr, ptr + len));
+
+      wasm = {
+        mountFile(name, data) {
+          const p = writeBytes(encoder.encode(name));
+          const d = writeBytes(data);
+          ex.bonedry_mount_file(sid, p.ptr, p.len, d.ptr, d.len);
+          freeBytes(p);
+          freeBytes(d);
+        },
+        callJson(obj) {
+          const req = writeBytes(encoder.encode(JSON.stringify(obj)));
+          const rLen = ex.bonedry_call_json(sid, req.ptr, req.len);
+          freeBytes(req);
+          const rPtr = ex.bonedry_response_ptr(sid);
+          const parsed = JSON.parse(readUtf8(rPtr, rLen));
+          const count = ex.bonedry_artifact_count(sid);
+          const artifacts = [];
+          for (let i = 0; i < count; i++) {
+            artifacts.push({
+              path: readUtf8(ex.bonedry_artifact_path_ptr(sid, i), ex.bonedry_artifact_path_len(sid, i)),
+              bytes: readCopy(ex.bonedry_artifact_data_ptr(sid, i), ex.bonedry_artifact_data_len(sid, i)),
+            });
+          }
+          return { resp: parsed, artifacts };
+        },
+      };
+
+      const kb = (bytes.byteLength / 1024).toFixed(0);
+      statusDot.classList.add("ready");
+      wasmStatus.textContent = `WASM ${kb} KB · ready`;
+      runBtn.disabled = false;
+      runEval({ animateSwap: false });
+    }
+
+    function metricCard(label, value, cls = "") {
+      return `<div class="metric ${cls}"><span class="metric-label">${label}</span><span class="metric-value">${value}</span></div>`;
+    }
+
+    function runEval({ animateSwap = false } = {}) {
+      if (!wasm) return;
+      if (animateSwap) previewImg.classList.add("swapping");
+
+      const t0 = performance.now();
+      const { resp, artifacts } = wasm.callJson({
+        cmd: "eval",
+        code: editor.value,
+        strict: false,
+        out: ["preview.png"],
+      });
+      const dt = (performance.now() - t0).toFixed(1);
+      timingLabel.textContent = `Eval + 8f render · ${dt} ms`;
+
+      if (!resp.ok) {
+        statsBar.innerHTML = metricCard("Status", "Eval error", "err");
+        lintSummaryMeta.textContent = "Error";
+        consoleEl.textContent = resp.error;
+        previewImg.classList.remove("swapping");
+        return;
+      }
+
+      const r = resp.result;
+      const lintClean = !r.lint;
+      const hasErrors = r.lint && r.lint.issues.some((i) => i.severity === "error" || i.severity === "Error");
+      const lintCls = lintClean ? "ok" : hasErrors ? "err" : "warn";
+      const lintText = lintClean ? "0 tok clean" : `${r.lint.issues.length} issue(s)`;
+
+      statsBar.innerHTML = [
+        metricCard("Links / Joints", `${r.links} / ${r.joints}`),
+        metricCard("Loops", `${r.loops}`),
+        metricCard("Total Mass", `${r.total_mass_kg.toFixed(2)} kg`),
+        metricCard("Loop Residual", r.max_loop_residual_m != null ? `${r.max_loop_residual_m.toExponential(2)} m` : "—"),
+        metricCard("Lint", lintText, lintCls),
+      ].join("");
+
+      lintSummaryMeta.textContent = lintClean ? "Clean (omitted)" : `${r.lint.issues.length} diagnostic(s)`;
+      consoleEl.textContent = JSON.stringify(r, null, 2);
+
+      const pngArt = artifacts.find((a) => a.path.endsWith(".png"));
+      if (pngArt) {
+        if (lastPngUrl) URL.revokeObjectURL(lastPngUrl);
+        lastPngBytes = pngArt.bytes;
+        lastPngUrl = URL.createObjectURL(new Blob([pngArt.bytes], { type: "image/png" }));
+        previewImg.src = lastPngUrl;
+        if (animateSwap) {
+          requestAnimationFrame(() => previewImg.classList.remove("swapping"));
+        }
+      }
+      exportBtns.forEach((b) => (b.disabled = false));
+    }
+
+    function downloadBytes(filename, bytes) {
+      const url = URL.createObjectURL(new Blob([bytes]));
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    exportBtns.forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const ext = btn.dataset.ext;
+        if (ext === "png" && lastPngBytes) {
+          downloadBytes("bonedry_8f.png", lastPngBytes);
+          toast("Exported contact sheet", `${(lastPngBytes.length / 1024).toFixed(1)} KB`);
+          return;
+        }
+        const { resp, artifacts } = wasm.callJson({
+          cmd: "export",
+          out: [`bonedry_export.${ext}`],
+        });
+        if (!resp.ok) {
+          consoleEl.textContent = resp.error;
+          toast("Export failed", ext);
+          return;
+        }
+        for (const art of artifacts) {
+          downloadBytes(art.path, art.bytes);
+        }
+        const totalKb = (artifacts.reduce((s, a) => s + a.bytes.length, 0) / 1024).toFixed(1);
+        toast(`Exported .${ext}`, `${artifacts.length} file(s) · ${totalKb} KB`);
+      });
+    });
+
+    presetSelect.addEventListener("change", () => {
+      editor.value = PRESETS[presetSelect.value];
+      syncGutter();
+      runEval({ animateSwap: true });
+    });
+
+    runBtn.addEventListener("click", () => runEval({ animateSwap: false }));
+
+    editor.addEventListener("keydown", (e) => {
+      if ((e.metaKey || e.ctrlKey) && e.key === "Enter") {
+        e.preventDefault();
+        // Zero animation on keyboard-initiated action
+        runEval({ animateSwap: false });
+      } else if (e.key === "Tab") {
+        e.preventDefault();
+        const s = editor.selectionStart;
+        const end = editor.selectionEnd;
+        editor.value = editor.value.slice(0, s) + "  " + editor.value.slice(end);
+        editor.selectionStart = editor.selectionEnd = s + 2;
+        syncGutter();
+      }
+    });
+
+    async function mountGlbFile(file) {
+      if (!file || !wasm) return;
+      const u8 = new Uint8Array(await file.arrayBuffer());
+      wasm.mountFile(file.name, u8);
+      wasm.mountFile("-", u8);
+      const kb = (u8.length / 1024).toFixed(1);
+      mountedLabel.textContent = `VFS: ${file.name} (${kb} KB)`;
+      editor.value = `// Mounted Forma / Hullyeah GLB: ${file.name}\nasm = load("${file.name}")\nrig = asm | rig_from_parts(name="imported_rig")\nclip = rig | animate(name="preview", duration=2.0, fps=30, loop=true) | turntable(turns=1, axis=z)`;
+      syncGutter();
+      runEval({ animateSwap: true });
+      toast("Mounted GLB in WASM VFS", `${file.name} · ${kb} KB`);
+    }
+
+    glbUpload.addEventListener("change", (e) => mountGlbFile(e.target.files?.[0]));
+
+    let dragDepth = 0;
+    window.addEventListener("dragenter", (e) => {
+      e.preventDefault();
+      dragDepth++;
+      dropOverlay.classList.add("visible");
+    });
+    window.addEventListener("dragover", (e) => e.preventDefault());
+    window.addEventListener("dragleave", () => {
+      dragDepth = Math.max(0, dragDepth - 1);
+      if (dragDepth === 0) dropOverlay.classList.remove("visible");
+    });
+    window.addEventListener("drop", (e) => {
+      e.preventDefault();
+      dragDepth = 0;
+      dropOverlay.classList.remove("visible");
+      const file = [...(e.dataTransfer?.files || [])].find((f) => f.name.toLowerCase().endsWith(".glb"));
+      if (file) mountGlbFile(file);
+    });
+
+    initWasm().catch((err) => {
+      statusDot.classList.add("error");
+      wasmStatus.textContent = "Serve over HTTP";
+      consoleEl.textContent = `Run \`python3 -m http.server 8080\` from the bonedry repo root and open http://localhost:8080/web/index.html\n\n${err.message}`;
+    });
+  </script>
+</body>
+</html>
