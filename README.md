@@ -1,6 +1,6 @@
 # BoneDry (`bonedry-3d`)
 
-**A 1.0 MB native / 856 KB WASM pure-Rust headless rigging, kinematics & procedural animation engine built for AI agents, game engines, and robotics — CLI, WebAssembly, and 4-tool MCP server.**
+**A 1.0 MB native / 860 KB WASM pure-Rust headless rigging, kinematics & procedural animation engine built for AI agents, game engines, and robotics — CLI, WebAssembly, and 4-tool MCP server.**
 
 <p align="center">
   <img src="assets/readme_hero.png" alt="BoneDry — Pure-Rust Headless Rigging, Kinematics & Procedural Animation Engine for AI Agents" width="100%" />
@@ -10,25 +10,41 @@ BoneDry replaces the ~1–2 GB **Blender + Rigify + Maya + PyBullet + custom URD
 
 ---
 
-## Measured Head-to-Head (`macOS arm64`)
+## Benchmarks & Blind Multi-Model LLM Ablation (`macOS arm64`)
 
-| Metric | Incumbent (`Blender.app` + Rigify / Python `PyBullet` + `trimesh`) | **BoneDry v0.1 (`--strict`)** | Delta |
-|---|---:|---:|---:|
-| **Binary / Install Footprint** | **953 MB – 2.1 GB** (DCC + Python/C++ wheels) | **1.0 MB** Native CLI/MCP · **856 KB** WASM | **~950× smaller** |
-| **External Rust Crate Deps** | Python + C++ wheels / Qt / OpenGL | **3** (`serde`, `serde_json`, `miniz_oxide`) · **0 WASM imports** | Pure Rust |
-| **Exact Polyhedral Inertia** | Manual CAD export / approximate boxes | **Blow & Binstock** signed-tet + 3×3 Jacobi (`< 1e-11` err, 300 fuzz) | Exact principal axes |
-| **Closed-Loop 4-Bar / Gear Kinematics** | URDF silently drops loops; GUI-only in DCC | **Müller (2020) XPBD** (`1.6e-5 m` residual; exact gear phase lock) | Lossless MJCF + URDF report |
-| **Swept Inter-Part Collision Lint** | Discrete frame sampling (misses tunneling) | **BVH + Rotational Conservative Advancement** (`100%` catch vs dense substep) | Red contact highlights |
-| **Organic Deformation** | Raw LBS (candy-wrapper wrist/shoulder collapse) | **Geodesic Voxel Binding + Le & Hodgins CoR** + auto Swing–Twist baking | `0` volume collapse |
-| **Procedural Walk & Foliage** | Foot-sliding keyframes / brittle rig controllers | **Overgrowth stride-wheel** (`0` travel-cancelled slide) + **RootCause wind sway** | `0-tok` clean loops |
-| **MCP + Lint Token Overhead** | Verbose multi-turn error dumps | **4 tools (`eval`, `inspect`, `tx`, `export`)** · **0 extra tokens when clean** | Fused 1-turn `eval+out[]` |
-| **Automated Verification** | — | **35 / 35 tests · 2,600+ fuzz oracle cases · 0 compiler warnings** | Native == WASM parity |
+Every metric below is reproduced end-to-end and verified by an independent external Python oracle ([`bench/oracle.py`](bench/oracle.py), zero BoneDry code) against **Blender 5.3.0 (`bpy`)** and **Python (`trimesh + scipy`)** — full methodology, per-trial JSON logs, and reproduction scripts in **[`bench/README.md`](bench/README.md)**.
+
+<p align="center">
+  <img src="assets/readme_benchmarks.png" alt="BoneDry Head-to-Head Engine Performance & 24-Trial Blind Multi-Model LLM Ablation" width="100%" />
+</p>
+
+### Deterministic Head-to-Head (`T2` Forma CAD 2:1 Gearbox + Exact URDF)
+
+| Engine | Binary / Install | Cold-Start (median) | Peak RSS (`/usr/bin/time -l`) | Script Tokens (`o200k_base`) | Quat Flips | Speedup |
+|---|---:|---:|---:|---:|---:|---:|
+| **BoneDry Native (`--strict`)** | **1.02 MB** | **14.9 ms** | **3.5 MB** | **252** | **0** | **1.0×** |
+| **BoneDry WASM (`node`)** | **860 KB** | **59.3 ms** | 57.2 MB | **252** | **0** | 4.0× slower |
+| Python (`trimesh + scipy`) | ~180 MB | 575.3 ms | 96.8 MB | 1,552 | 0 | **38.7× slower** |
+| Blender 5.3.0 headless (`bpy`) | 952.7 MB | 897.6 ms | 238.8 MB | 964 | 5 | **60.4× slower** |
+
+### Blind Multi-Model LLM Ablation (3 Model Tiers × 4 Tasks × 2 Conditions = 24 Trials)
+
+Models had **zero pretraining exposure** to `BoneDry-Pipe` (given only the `907`-token `bonedry spec` and evaluated under `--strict`) vs full Python / Blender `bpy` access, up to 3 turns each:
+
+| Model Tier | Python / Blender (`Pass@3`) | **BoneDry-Pipe (`Pass@3`)** | Mean Cum. Tokens (`Py` → `BoneDry`) | Mean Lines (`Py` → `BoneDry`) | Median Exec (`Py` → `BoneDry`) |
+|---|---:|---:|---:|---:|---:|
+| **`flash_lite`** | 0.0% (0/4) | **75.0% (3/4)** | 4,829 → **1,185** | 119 → **14.5** | 758 ms → **11.1 ms** |
+| **`flash`** | 100.0% (4/4) | **100.0% (4/4)** | 4,515 → **825** | 321 → **14.8** | 541 ms → **9.6 ms** |
+| **`pro`** | 100.0% (4/4) | 75.0% (3/4)* | 7,032 → **1,072** | 353 → **13.0** | 637 ms → **14.0 ms** |
+| **OVERALL (n=12)** | 66.7% (8/12) | **83.3% (10/12)** | 5,458 → **1,027 (5.3× fewer)** | 264 → **14.1 (18.7× less)** | 697 ms → **9.6 ms (72.5× faster)** |
+
+*\*Honest `--strict` note: `pro T1` reached `0.136 mm` pin closure error (15× tighter than the `2.0 mm` external oracle) on turn 3, which BoneDry's `0.100 mm` `--strict` gate rejected; reported unmodified as a miss. Exact Blow & Binstock inertia matches `trimesh` to `≤ 1.26e-6` mass / `≤ 4.09e-5` principal tensor error across all 4 beveled CAD parts. MCP `tools/list` schema is `283` tokens (`o200k_base`); GBNF grammar is `337` tokens.*
 
 ---
 
 ## Features
 
-- **Declarative `BoneDry-Pipe` Language (`~500 tokens` + GBNF):** Chain assembly loading, rigid/skeletal binding, joints, closed loops, procedural motion, smoothing, and deterministic linting cleanly (`load() | rig_from_parts(...) | joint(...) | gear_couple(...) | animate(...) | actuate(...) | lint(...)`) with zero fragile GUI clicking.
+- **Declarative `BoneDry-Pipe` Language (`907` tokens + `337`-token GBNF):** Chain assembly loading, rigid/skeletal binding, joints, closed loops, procedural motion, smoothing, and deterministic linting cleanly (`load() | rig_from_parts(...) | joint(...) | gear_couple(...) | animate(...) | actuate(...) | lint(...)`) with zero fragile GUI clicking.
 - **Exact Mechanical & Robotics Kinematics:**
   - **Blow & Binstock** exact watertight polyhedral mass, center of mass, full 3×3 symmetric inertia tensor, and 3×3 Jacobi principal-axis diagonalization.
   - **Müller (2020) rigid-body XPBD** positional & angular constraint projections supporting `fixed`, `hinge` (limits + motor), `slider`, `ball` (swing/twist cone), hydraulic telescoping `piston`, `gear_couple`, spatial `tendon`, and **closed-loop 4-bar linkages** (`< 1.6e-5 m` residual).
@@ -60,7 +76,7 @@ BoneDry replaces the ~1–2 GB **Blender + Rigify + Maya + PyBullet + custom URD
 
 ## Quickstart
 
-### Option 1 — Zero-Install via npm (Cross-Platform 856 KB WASM)
+### Option 1 — Zero-Install via npm (Cross-Platform 860 KB WASM)
 
 ```bash
 npx -y bonedry-3d eval --strict --out four_bar_8f.png --out four_bar.glb --out four_bar.mjcf --out four_bar.urdf examples/four_bar.bd
@@ -117,8 +133,9 @@ forma eval -e '...' --scene --out - \
 BoneDry is designed for drop-in agent use via **MCP**, **CLI**, **Agent Skills**, **GBNF constrained decoding**, or the **zero-backend browser WASM playground**:
 
 - **LLM Agent Skill:** [`SKILL.md`](SKILL.md)
-- **Constrained-decoding grammar:** `bonedry spec --gbnf`
-- **Language reference (~500 tokens):** `bonedry spec`
+- **Constrained-decoding grammar (`337` tokens):** `bonedry spec --gbnf`
+- **Language reference (`907` tokens):** `bonedry spec`
+- **Benchmarks & External Oracle:** [`bench/README.md`](bench/README.md)
 - **Zero-Backend Browser Playground:** [`web/index.html`](web/index.html) (loads `npm/wasm/bonedry.wasm` directly with drag-and-drop Forma/Hullyeah `.glb` VFS mounting)
 
 ### MCP Server Setup (`bonedry mcp` / `npx -y -p bonedry-3d bonedry-mcp`)
