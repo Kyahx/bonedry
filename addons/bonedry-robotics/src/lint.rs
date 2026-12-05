@@ -36,11 +36,16 @@ impl LintRuleAddon for RoboticsInertiaLint {
             let d = mp.diag_inertia;
             let eps = 1e-9 * (d.x + d.y + d.z).max(1.0);
             if d.x + d.y + eps < d.z || d.y + d.z + eps < d.x || d.z + d.x + eps < d.y {
+                let geometry_hint = if mp.watertight {
+                    ""
+                } else {
+                    "; mesh topology may contain open edges, split seams or inconsistent winding"
+                };
                 rep.push(LintIssue {
                     severity: LintSeverity::Error,
                     code: "ROBOTICS_INERTIA_TRIANGLE_INEQ".into(),
                     message: format!(
-                        "principal inertia ({:.4e}, {:.4e}, {:.4e}) on '{}' violates triangle inequality",
+                        "principal inertia ({:.4e}, {:.4e}, {:.4e}) on '{}' violates triangle inequality{geometry_hint}",
                         d.x, d.y, d.z, link.name
                     ),
                     time_range: None,
