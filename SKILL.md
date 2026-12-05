@@ -11,6 +11,10 @@ Pure-Rust (~1 MB native / ~830 KB WASM) headless rigging, kinematics, and proced
 - **Zero-GPU Visual Verification:** 8-frame isometric contact-sheet `.png` with swept inter-part collisions highlighted in red.
 - **0-Token-When-Clean Lint:** Deterministic `animsmith`-grade track hygiene (`QUAT_FLIP`, `LOOP_CLOSURE`, `LOOP_SEAM_VEL/ROT`, `HIGH_JERK_LDLJ`, `FOOT_SLIDE`, `SKIN_COLLAPSE`) + exact Rotational Conservative Advancement swept CCD.
 
+## Rigid assembly goal planner
+
+Use BoneDry directly for rig authoring. To deliver textured rigid motion across engines, provide BoneDry source in `motion` with the conditioned input bound as `assembly`. Request `animated` or `preview` through the gateway and check the receipt’s pose sample count. [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md)
+
 ## Quick Setup (CLI & MCP)
 
 ```bash
