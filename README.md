@@ -10,11 +10,11 @@ BoneDry replaces the ~1–2 GB **Blender + Rigify + Maya + PyBullet + custom URD
 
 ---
 
-## Rigid assembly goal planner
+## Cross-engine goal planner
 
-Use BoneDry directly to author or inspect a rig. For a textured rigid assembly, the planner builds the named parts with [Forma](https://github.com/wrong-nebula/forma), conditions them with [Hullyeah](https://github.com/wrong-nebula/hullyeah), and binds BoneDry’s sampled motion to the visual mesh and its hulls. [Jolteon](https://github.com/wrong-nebula/jolteon) renders selected frames. A `scene_preview` can add scenery through the optional [RootCause integration](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md#rootcause-environments).
+Start with a procedural rig or an existing model and request a clip or animation preview. Other goals can consume the result, or run independently in the same request. The goal planner works backward from the requested outputs, selects producers and reuses shared prerequisites. Rigid assembly is one available recipe. [Goal planner guide](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md)
 
-The planner runs the stages needed for each goal and returns file paths with checks for baked maps, attached hulls and sampled poses when an animated asset is present. [Goal planner setup and example](https://github.com/wrong-nebula/forma/blob/main/examples/rigid-stack/README.md)
+Available engines include [Forma](https://github.com/wrong-nebula/forma) for geometry and CAD export, [Hullyeah](https://github.com/wrong-nebula/hullyeah) for mesh conditioning and collision hulls, BoneDry for rigging and animation, [Jolteon](https://github.com/wrong-nebula/jolteon) for lighting and rendering, and [RootCause](https://github.com/wrong-nebula/forma/blob/main/examples/goal-planner/README.md#rootcause-environments) for optional world generation.
 
 ## Benchmarks & Blind Multi-Model LLM Ablation (`macOS arm64`)
 
