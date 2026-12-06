@@ -38,6 +38,7 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "actuate",
     "actuate_2d",
     "additive_layer",
+    "aim",
     "aim_constraint",
     "animate",
     "animate_2d",
@@ -76,6 +77,7 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "explode",
     "export",
     "extrude_3d",
+    "follow",
     "foot_lock",
     "gear_couple",
     "groom_curves",
@@ -96,6 +98,7 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "jump_arc",
     "jump_cycle",
     "jump_cycle_2d",
+    "key",
     "keyframe",
     "keyframe_2d",
     "limits",
@@ -113,6 +116,7 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "loop_weld",
     "mirror_bones",
     "mirror_clip",
+    "mirror_keys",
     "nocollide",
     "pack_clips",
     "pair_scene",
@@ -129,6 +133,7 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "part_rect",
     "part_rounded_rect",
     "path_constraint",
+    "pin",
     "piston",
     "plant_2d",
     "policy_blend",
@@ -155,6 +160,7 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "scale_rig",
     "secondary_chain",
     "secondary_chain_2d",
+    "share",
     "shutter",
     "simulate",
     "simulate_2d",
@@ -162,6 +168,8 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "skeleton_2d",
     "smooth",
     "socket",
+    "solve_keys",
+    "spread",
     "squash_stretch",
     "state_machine",
     "stepped",
@@ -277,6 +285,8 @@ Ragdoll, Synced Duels, Facial, Props & Engine Packs:
   rope_3d("r", from=..., to=..., segments=8, pin_end=false) | rope_2d(...) | prop_chest("c") | prop_chest_2d("c") | prop_door("d") | prop_sign("s")
   VFX USD Exports: .usda (points + velocities + accelerations + UsdGeomBasisCurves) | .layered.usda (root + _rig/_anim/_cfx subLayers)
   mirror_bones(from="left", to="right") | nocollide("bone") | limits("bone", range_x=, range_y=, range_z=, cone=, twist=) | attach_mesh(bone="head", mesh="prop", world=false)
+  key(t=0.0, bone="hips", rot=(rx,ry,rz), twist=deg, move=(mx,my,mz), ease="smooth"|"linear") | pin("foot", t0=0.0, t1=0.6, fade=0.06, speed=1.0) | mirror_keys(from="left", to="right", shift=0.5)
+  spread(bones=[...]) | share(child=, parent=, ratio=) | follow(bone=, of=, ratio=) | aim("head", target=(x,y,z), weight=1.0) | solve_keys(in_place_speed=1.0)
 "#;
 
 /// Focused Robotics, MuJoCo/URDF/OpenUSD & PufferLib RL reference.

@@ -3,6 +3,7 @@ pub mod d2;
 pub mod facial;
 pub mod gamedev;
 pub mod inertialize;
+pub mod keyframe;
 pub mod locomotion;
 pub mod mocap;
 pub mod polish;
@@ -62,6 +63,10 @@ pub use rig_rl::{
 };
 
 pub use inertialize::{transition_inertial_quintic, QuinticInertializer};
+pub use keyframe::{
+    generate_keyframed_clip, mirror_side_keys, AimRule, CouplingRule, FootPinSpec,
+    KeyframeClipSpec, KeyframeSpec,
+};
 pub use locomotion::{
     apply_secondary_chain, generate_walk_cycle, InertializerConfig, StrideWheelConfig,
 };
