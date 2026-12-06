@@ -43,6 +43,7 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "animate_2d",
     "assembly",
     "assembly_2d",
+    "attach_mesh",
     "auto_inertia",
     "avoid_collisions",
     "avoid_collisions_2d",
@@ -97,6 +98,7 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "jump_cycle_2d",
     "keyframe",
     "keyframe_2d",
+    "limits",
     "lint",
     "lint_2d",
     "lip_sync",
@@ -109,7 +111,9 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "loop_pin",
     "loop_pin_2d",
     "loop_weld",
+    "mirror_bones",
     "mirror_clip",
+    "nocollide",
     "pack_clips",
     "pair_scene",
     "part_biped",
@@ -272,6 +276,7 @@ Ragdoll, Synced Duels, Facial, Props & Engine Packs:
   groom_curves("hair_groom", attach="head", guides=8, strands=48, length=0.42, clump=0.45) | shutter(subframes=3, open=-0.25, close=0.25)
   rope_3d("r", from=..., to=..., segments=8, pin_end=false) | rope_2d(...) | prop_chest("c") | prop_chest_2d("c") | prop_door("d") | prop_sign("s")
   VFX USD Exports: .usda (points + velocities + accelerations + UsdGeomBasisCurves) | .layered.usda (root + _rig/_anim/_cfx subLayers)
+  mirror_bones(from="left", to="right") | nocollide("bone") | limits("bone", range_x=, range_y=, range_z=, cone=, twist=) | attach_mesh(bone="head", mesh="prop", world=false)
 "#;
 
 /// Focused Robotics, MuJoCo/URDF/OpenUSD & PufferLib RL reference.

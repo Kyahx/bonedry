@@ -1348,19 +1348,138 @@ impl BoneDryEngine {
                 Ok(RuntimeVal::Rig(rig))
             }
             "bake_twist_bones" => {
-                let mut rig = expect_rig(input, "bake_twist_bones()")?;
                 let limb_name = get_kw(&call.args, "limb")
                     .or_else(|| get_pos_or_kw(&call.args, 0, "limb"))
                     .ok_or("bake_twist_bones() requires limb name")?
-                    .as_str()?;
-                let limb_link = rig
-                    .link_id(limb_name)
-                    .ok_or_else(|| format!("unknown limb '{limb_name}'"))?;
+                    .as_str()?
+                    .to_string();
                 let count = get_kw(&call.args, "count")
                     .map(|v| v.as_f64())
                     .transpose()?
                     .unwrap_or(2.0) as usize;
-                bake_twist_bones(&mut rig, None, &TwistBakeSpec { limb_link, count })?;
+                match input {
+                    RuntimeVal::Rig(mut rig) => {
+                        let limb_link = rig
+                            .link_id(&limb_name)
+                            .ok_or_else(|| format!("unknown limb '{limb_name}'"))?;
+                        bake_twist_bones(&mut rig, None, &TwistBakeSpec { limb_link, count })?;
+                        Ok(RuntimeVal::Rig(rig))
+                    }
+                    RuntimeVal::ClipBuilder { .. } => {
+                        let finalized = self.finalize_val(input);
+                        let RuntimeVal::ClipBuilder {
+                            mut rig,
+                            name,
+                            duration,
+                            fps,
+                            looped,
+                            actuates,
+                            clip,
+                            lint_cfg: lc,
+                        } = finalized
+                        else {
+                            unreachable!();
+                        };
+                        let limb_link = rig
+                            .link_id(&limb_name)
+                            .ok_or_else(|| format!("unknown limb '{limb_name}'"))?;
+                        let mut c = clip
+                            .unwrap_or_else(|| Clip::new(&name, duration, fps, looped));
+                        bake_twist_bones(&mut rig, Some(&mut c), &TwistBakeSpec { limb_link, count })?;
+                        Ok(RuntimeVal::ClipBuilder {
+                            rig,
+                            name,
+                            duration,
+                            fps,
+                            looped,
+                            actuates,
+                            clip: Some(c),
+                            lint_cfg: lc,
+                        })
+                    }
+                    _ => Err("bake_twist_bones() expects a rig or animated clip input".into()),
+                }
+            }
+            "mirror_bones" => {
+                let mut rig = expect_rig(input, "mirror_bones()")?;
+                let from = get_pos_or_kw(&call.args, 0, "from")
+                    .map(|v| v.as_str())
+                    .transpose()?
+                    .unwrap_or("left");
+                let to = get_pos_or_kw(&call.args, 1, "to")
+                    .map(|v| v.as_str())
+                    .transpose()?
+                    .unwrap_or("right");
+                rig.mirror_bones(from, to);
+                Ok(RuntimeVal::Rig(rig))
+            }
+            "nocollide" => {
+                let mut rig = expect_rig(input, "nocollide()")?;
+                let bname = get_pos_or_kw(&call.args, 0, "bone")
+                    .ok_or("nocollide() requires bone name")?
+                    .as_str()?;
+                let lid = rig
+                    .link_id(bname)
+                    .ok_or_else(|| format!("nocollide(): unknown bone '{bname}'"))?;
+                rig.exclude_subtree_collisions(lid);
+                Ok(RuntimeVal::Rig(rig))
+            }
+            "limits" => {
+                let mut rig = expect_rig(input, "limits()")?;
+                let bname = get_pos_or_kw(&call.args, 0, "bone")
+                    .ok_or("limits() requires bone name")?
+                    .as_str()?;
+                let lid = rig
+                    .link_id(bname)
+                    .ok_or_else(|| format!("limits(): unknown bone '{bname}'"))?;
+                let parse_range = |key: &str| -> Result<Option<(f64, f64)>, String> {
+                    match get_kw(&call.args, key) {
+                        Some(v) => Ok(Some(v.as_pair_f64()?)),
+                        None => Ok(None),
+                    }
+                };
+                let rx = parse_range("range_x")?;
+                let ry = parse_range("range_y")?;
+                let rz = parse_range("range_z")?;
+                let euler = if rx.is_some() || ry.is_some() || rz.is_some() {
+                    let inf = (-180.0, 180.0);
+                    Some([rx.unwrap_or(inf), ry.unwrap_or(inf), rz.unwrap_or(inf)])
+                } else {
+                    None
+                };
+                let cone = get_kw(&call.args, "cone").map(|v| v.as_f64()).transpose()?;
+                let twist = parse_range("twist")?;
+                rig.set_bone_limits(lid, euler, cone, twist)?;
+                Ok(RuntimeVal::Rig(rig))
+            }
+            "attach_mesh" => {
+                let mut rig = expect_rig(input, "attach_mesh()")?;
+                let bname = get_pos_or_kw(&call.args, 0, "bone")
+                    .ok_or("attach_mesh() requires bone=...")?
+                    .as_str()?;
+                let lid = rig
+                    .link_id(bname)
+                    .ok_or_else(|| format!("attach_mesh(): unknown bone '{bname}'"))?;
+                let asm_var = get_pos_or_kw(&call.args, 1, "mesh")
+                    .ok_or("attach_mesh() requires mesh=<assembly_var>")?
+                    .as_str()?;
+                let parts = match env.get(asm_var) {
+                    Some(RuntimeVal::Assembly(p)) if !p.is_empty() => p,
+                    _ => return Err(format!("attach_mesh(): '{}' is not a non-empty assembly", asm_var)),
+                };
+                let world_space = get_kw(&call.args, "world")
+                    .map(|v| v.as_bool())
+                    .transpose()?
+                    .unwrap_or(false);
+                let src = &parts[0].part;
+                let attached = if world_space {
+                    let inv = rig.links[lid.0].rest_world.inverse_rigid();
+                    let wf = src.rest_world;
+                    Arc::new(src.mesh.transformed(&inv.compose(&wf)))
+                } else {
+                    Arc::clone(&src.mesh)
+                };
+                rig.links[lid.0].mesh = Some(attached);
                 Ok(RuntimeVal::Rig(rig))
             }
             "rig_from_parts" => {
