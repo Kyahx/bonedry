@@ -13,7 +13,7 @@ fn print_usage() {
         "BoneDry 0.2.0 — Headless Rigging, Kinematics & Procedural Animation Engine\n\
          Usage:\n\
          \tbonedry spec [--core | --2d | --gamedev | --robotics | --full | --gbnf]\n\
-         \tbonedry eval [--strict] [--deny-warnings] [--json] [--in <mesh.glb | ->] [-e <code>] [--out <path | -> ...] [--format <glb|png|mjcf|urdf|usda>] [script.bd | -]\n\
+         \tbonedry eval [--strict] [--deny-warnings] [--json] [--focus <bone>] [--focus-radius <m>] [--in <mesh.glb | ->] [-e <code>] [--out <path | -> ...] [--format <glb|png|mjcf|urdf|usda>] [script.bd | -]\n\
          \tbonedry watch [--strict] [--deny-warnings] [--interval <ms>] [--once] [--in <mesh.glb>] [--out <path> ...] <script.bd>\n\
          \tbonedry inspect [--in <mesh.glb | ->] [-e <code>] [script.bd | -]\n\
          \tbonedry addons\n\
@@ -182,6 +182,22 @@ fn main() {
                     "--strict" => strict = true,
                     "--deny-warnings" => deny_warnings = true,
                     "--json" => {}
+                    "--focus" => {
+                        i += 1;
+                        if i >= args.len() {
+                            eprintln!("--focus requires a bone name");
+                            process::exit(1);
+                        }
+                        env::set_var("BONEDRY_RENDER_FOCUS", &args[i]);
+                    }
+                    "--focus-radius" => {
+                        i += 1;
+                        if i >= args.len() {
+                            eprintln!("--focus-radius requires meters");
+                            process::exit(1);
+                        }
+                        env::set_var("BONEDRY_RENDER_FOCUS_RADIUS", &args[i]);
+                    }
                     "--eval" | "-e" => {
                         i += 1;
                         if i >= args.len() {

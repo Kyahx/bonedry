@@ -237,6 +237,7 @@ fn overgrowth_walk_cycle_zero_foot_slide_and_gltf_skins_export() {
         bounce_m: 0.03,
         arm_swing_rad: 0.40,
         secondary_halflife: 0.08,
+        ..StrideWheelConfig::default()
     };
     let clip = generate_walk_cycle(&rig, "walk", 60.0, &cfg);
 
@@ -307,4 +308,27 @@ walk = animate(hero, fps=30, loop=true, name="walk")
     let out = engine.eval_script(script, false, &[], None).expect("biped DSL eval failed");
     assert!(out.links >= 14);
     assert!(out.clip_frames.unwrap_or(0) >= 20);
+}
+
+#[test]
+fn dsl_keyframe_pin_mirror_and_follow_evaluation() {
+    let script = r#"
+units("m")
+hero = biped_rig("hero", res=24, stiffness=0.5, cor=true, mode="cor")
+walk = animate(hero, name="step", duration=0.8, fps=20, loop=true)
+  | key(t=0.0, bone="pelvis", move=(0, 0, -0.02), rot=(0, 6, 0), ease="smoothstep")
+  | key(t=0.4, bone="pelvis", move=(0, 0, 0.02), rot=(0, 4, 0), ease="smoothstep")
+  | key(t=0.0, bone="upper_arm_L", rot=(-20, 0, 0), twist=15, ease="smoothstep")
+  | pin("foot_L", t0=0.0, t1=0.4, fade=0.05, speed=0.8)
+  | mirror_keys(from="_L", to="_R", shift=0.5)
+  | spread(bones=["spine", "chest"])
+  | solve_keys(in_place_speed=0.8)
+  | lint(swept_collision=false, foot_slide=true, skin_collapse=true, loop_closure=true)
+"#;
+    let mut engine = BoneDryEngine::new();
+    let out = engine
+        .eval_script(script, true, &[], None)
+        .expect("keyframe/pin/mirror DSL failed");
+    assert!(out.links >= 14);
+    assert!(out.clip_frames.unwrap_or(0) >= 16);
 }

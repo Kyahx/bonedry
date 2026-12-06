@@ -62,6 +62,8 @@ pub struct Clip {
     pub facial: Option<FacialTrack>,
     pub max_loop_residual_m: f64,
     pub peak_joint_torques: Vec<(String, f64)>,
+    #[serde(default)]
+    pub joint_limit_exceedances: Vec<(String, f64)>,
 }
 
 impl Clip {
@@ -93,6 +95,7 @@ impl Clip {
             facial: None,
             max_loop_residual_m: 0.0,
             peak_joint_torques: Vec::new(),
+            joint_limit_exceedances: Vec::new(),
         }
     }
 

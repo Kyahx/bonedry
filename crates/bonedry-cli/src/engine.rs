@@ -18,12 +18,13 @@ use bonedry_export::{
 use bonedry_lint::{lint_rig_and_clip, lint_rig_and_clip_2d, LintConfig};
 use bonedry_motion::{
     apply_secondary_chain, build_humanoid_balance_rig, extract_joint_state_from_clip,
-    generate_actuate, generate_explode, generate_ik_track, generate_turntable, generate_walk_cycle,
-    generate_wind_sway, rollout_balance_policy, rollout_rig_policy, smooth_clip_spring,
-    transition_inertial_quintic, ActuateTarget, ActuateTarget2D, BalanceEpisodeTelemetry, EaseMode,
-    ExplodeAxis, IkTrack2DSpec, IkTrackSpec, Keyframe2DSpec, PolicyMlp, RigEpisodeTelemetry,
-    RigRlSpec, RigRolloutConfig, ShoveEvent, StrideWheelConfig, WindSwayConfig, BALANCE_ACT_DIM,
-    BALANCE_OBS_DIM,
+    generate_actuate, generate_explode, generate_ik_track, generate_keyframed_clip,
+    generate_turntable, generate_walk_cycle, generate_wind_sway, mirror_side_keys,
+    rollout_balance_policy, rollout_rig_policy, smooth_clip_spring, transition_inertial_quintic,
+    ActuateTarget, ActuateTarget2D, AimRule, BalanceEpisodeTelemetry, CouplingRule, EaseMode,
+    ExplodeAxis, FootPinSpec, IkTrack2DSpec, IkTrackSpec, Keyframe2DSpec, KeyframeClipSpec,
+    KeyframeSpec, PolicyMlp, RigEpisodeTelemetry, RigRlSpec, RigRolloutConfig, ShoveEvent,
+    StrideWheelConfig, WindSwayConfig, BALANCE_ACT_DIM, BALANCE_OBS_DIM,
 };
 use bonedry_render::{render_balance_telemetry_sheet_png, render_rig_telemetry_sheet_png};
 use bonedry_solve::{
@@ -54,6 +55,15 @@ impl AssemblyPart {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct KeyframeClipState {
+    pub(crate) keys: Vec<KeyframeSpec>,
+    pub(crate) pins: Vec<FootPinSpec>,
+    pub(crate) couplings: Vec<CouplingRule>,
+    pub(crate) aims: Vec<AimRule>,
+    pub(crate) in_place_speed: Option<f64>,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum RuntimeVal {
     Unit,
@@ -66,6 +76,7 @@ pub(crate) enum RuntimeVal {
         fps: f64,
         looped: bool,
         actuates: Vec<ActuateTarget>,
+        kf: KeyframeClipState,
         clip: Option<Clip>,
         lint_cfg: LintConfig,
     },
@@ -458,11 +469,31 @@ impl BoneDryEngine {
                 fps,
                 looped,
                 actuates,
+                kf,
                 clip,
                 lint_cfg,
             } => {
                 let mut final_clip = if let Some(c) = clip {
                     Some(c)
+                } else if !kf.keys.is_empty()
+                    || !kf.pins.is_empty()
+                    || !kf.couplings.is_empty()
+                    || !kf.aims.is_empty()
+                {
+                    Some(generate_keyframed_clip(
+                        &rig,
+                        &KeyframeClipSpec {
+                            name: name.clone(),
+                            duration,
+                            fps,
+                            looped,
+                            in_place_speed_mps: kf.in_place_speed,
+                            keys: kf.keys.clone(),
+                            pins: kf.pins.clone(),
+                            couplings: kf.couplings.clone(),
+                            aims: kf.aims.clone(),
+                        },
+                    ))
                 } else if !actuates.is_empty() {
                     Some(generate_actuate(
                         &rig,
@@ -491,6 +522,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    kf,
                     clip: final_clip,
                     lint_cfg,
                 }
@@ -1002,6 +1034,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    kf: KeyframeClipState::default(),
                     clip: Some(chosen),
                     lint_cfg: LintConfig::default(),
                 })
@@ -1055,6 +1088,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    kf: KeyframeClipState::default(),
                     clip: Some(clip),
                     lint_cfg: LintConfig::default(),
                 })
@@ -1777,8 +1811,396 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    kf: KeyframeClipState::default(),
                     clip: None,
                     lint_cfg: LintConfig::default(),
+                })
+            }
+            "key" => {
+                let RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    mut kf,
+                    lint_cfg: lc,
+                    ..
+                } = input
+                else {
+                    return Err("key() must follow animate()".into());
+                };
+                let time_s = get_pos_or_kw(&call.args, 0, "t")
+                    .ok_or("key() requires time t=...")?
+                    .as_f64()?;
+                let bname = get_pos_or_kw(&call.args, 1, "bone")
+                    .ok_or("key() requires bone=...")?
+                    .as_str()?;
+                let link = rig
+                    .link_id(bname)
+                    .ok_or_else(|| format!("key(): unknown bone '{bname}'"))?;
+                let rot_deg = get_kw(&call.args, "rot").map(|v| v.as_vec3()).transpose()?;
+                let twist_deg = get_kw(&call.args, "twist").map(|v| v.as_f64()).transpose()?;
+                let move_m = get_kw(&call.args, "move")
+                    .map(|v| v.as_vec3().map(|m| m * sc))
+                    .transpose()?;
+                let ease = get_kw(&call.args, "ease")
+                    .map(|v| v.as_str())
+                    .transpose()?
+                    .map(EaseMode::parse)
+                    .unwrap_or(EaseMode::Smoothstep);
+                kf.keys.push(KeyframeSpec {
+                    time_s,
+                    link,
+                    rot_deg,
+                    twist_deg,
+                    move_m,
+                    ease,
+                });
+                Ok(RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    kf,
+                    clip: None,
+                    lint_cfg: lc,
+                })
+            }
+            "pin" => {
+                let RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    mut kf,
+                    lint_cfg: lc,
+                    ..
+                } = input
+                else {
+                    return Err("pin() must follow animate()".into());
+                };
+                let bname = get_pos_or_kw(&call.args, 0, "bone")
+                    .ok_or("pin() requires foot bone name")?
+                    .as_str()?;
+                let foot_link = rig
+                    .link_id(bname)
+                    .ok_or_else(|| format!("pin(): unknown bone '{bname}'"))?;
+                let toes_link = get_kw(&call.args, "toes")
+                    .map(|v| v.as_str())
+                    .transpose()?
+                    .map(|tn| {
+                        rig.link_id(tn)
+                            .ok_or_else(|| format!("pin(): unknown toes bone '{tn}'"))
+                    })
+                    .transpose()?;
+                let t0 = get_pos_or_kw(&call.args, 1, "t0")
+                    .ok_or("pin() requires t0=...")?
+                    .as_f64()?;
+                let t1 = get_pos_or_kw(&call.args, 2, "t1")
+                    .ok_or("pin() requires t1=...")?
+                    .as_f64()?;
+                let fade = get_kw(&call.args, "fade")
+                    .map(|v| v.as_f64())
+                    .transpose()?
+                    .unwrap_or(0.06);
+                if let Some(spd) = get_kw(&call.args, "speed").map(|v| v.as_f64()).transpose()? {
+                    kf.in_place_speed = Some(spd * sc);
+                }
+                kf.pins.push(FootPinSpec {
+                    foot_link,
+                    toes_link,
+                    t0,
+                    t1,
+                    fade,
+                });
+                Ok(RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    kf,
+                    clip: None,
+                    lint_cfg: lc,
+                })
+            }
+            "mirror_keys" => {
+                let RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    mut kf,
+                    lint_cfg: lc,
+                    ..
+                } = input
+                else {
+                    return Err("mirror_keys() must follow animate()".into());
+                };
+                let from = get_pos_or_kw(&call.args, 0, "from")
+                    .map(|v| v.as_str())
+                    .transpose()?
+                    .unwrap_or("left");
+                let to = get_pos_or_kw(&call.args, 1, "to")
+                    .map(|v| v.as_str())
+                    .transpose()?
+                    .unwrap_or("right");
+                let shift = get_kw(&call.args, "shift")
+                    .map(|v| v.as_f64())
+                    .transpose()?
+                    .unwrap_or(0.0);
+                mirror_side_keys(
+                    &rig,
+                    &mut kf.keys,
+                    &mut kf.pins,
+                    from,
+                    to,
+                    shift,
+                    duration,
+                    looped,
+                );
+                Ok(RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    kf,
+                    clip: None,
+                    lint_cfg: lc,
+                })
+            }
+            "spread" => {
+                let RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    mut kf,
+                    lint_cfg: lc,
+                    ..
+                } = input
+                else {
+                    return Err("spread() must follow animate()".into());
+                };
+                let list = get_pos_or_kw(&call.args, 0, "bones")
+                    .ok_or("spread() requires bones=[...]")?
+                    .as_list()?;
+                let mut links = Vec::with_capacity(list.len());
+                for item in list {
+                    let bn = item.as_str()?;
+                    links.push(
+                        rig.link_id(bn)
+                            .ok_or_else(|| format!("spread(): unknown bone '{bn}'"))?,
+                    );
+                }
+                kf.couplings.push(CouplingRule::Spread { links });
+                Ok(RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    kf,
+                    clip: None,
+                    lint_cfg: lc,
+                })
+            }
+            "share" => {
+                let RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    mut kf,
+                    lint_cfg: lc,
+                    ..
+                } = input
+                else {
+                    return Err("share() must follow animate()".into());
+                };
+                let cname = get_pos_or_kw(&call.args, 0, "child")
+                    .ok_or("share() requires child=...")?
+                    .as_str()?;
+                let pname = get_pos_or_kw(&call.args, 1, "parent")
+                    .ok_or("share() requires parent=...")?
+                    .as_str()?;
+                let ratio = get_pos_or_kw(&call.args, 2, "ratio")
+                    .ok_or("share() requires ratio=...")?
+                    .as_f64()?;
+                let child = rig
+                    .link_id(cname)
+                    .ok_or_else(|| format!("share(): unknown bone '{cname}'"))?;
+                let parent = rig
+                    .link_id(pname)
+                    .ok_or_else(|| format!("share(): unknown bone '{pname}'"))?;
+                kf.couplings.push(CouplingRule::Share {
+                    child,
+                    parent,
+                    ratio,
+                });
+                Ok(RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    kf,
+                    clip: None,
+                    lint_cfg: lc,
+                })
+            }
+            "follow" => {
+                let RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    mut kf,
+                    lint_cfg: lc,
+                    ..
+                } = input
+                else {
+                    return Err("follow() must follow animate()".into());
+                };
+                let bname = get_pos_or_kw(&call.args, 0, "bone")
+                    .ok_or("follow() requires bone=...")?
+                    .as_str()?;
+                let oname = get_pos_or_kw(&call.args, 1, "of")
+                    .ok_or("follow() requires of=...")?
+                    .as_str()?;
+                let ratio = get_pos_or_kw(&call.args, 2, "ratio")
+                    .ok_or("follow() requires ratio=...")?
+                    .as_f64()?;
+                let bone = rig
+                    .link_id(bname)
+                    .ok_or_else(|| format!("follow(): unknown bone '{bname}'"))?;
+                let of = rig
+                    .link_id(oname)
+                    .ok_or_else(|| format!("follow(): unknown bone '{oname}'"))?;
+                kf.couplings.push(CouplingRule::Follow { bone, of, ratio });
+                Ok(RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    kf,
+                    clip: None,
+                    lint_cfg: lc,
+                })
+            }
+            "aim" => {
+                let RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    mut kf,
+                    lint_cfg: lc,
+                    ..
+                } = input
+                else {
+                    return Err("aim() must follow animate()".into());
+                };
+                let bname = get_pos_or_kw(&call.args, 0, "bone")
+                    .ok_or("aim() requires bone=...")?
+                    .as_str()?;
+                let link = rig
+                    .link_id(bname)
+                    .ok_or_else(|| format!("aim(): unknown bone '{bname}'"))?;
+                let target_world = get_kw(&call.args, "target")
+                    .ok_or("aim() requires target=(x,y,z)")?
+                    .as_vec3()?
+                    * sc;
+                let weight = get_kw(&call.args, "weight")
+                    .map(|v| v.as_f64())
+                    .transpose()?
+                    .unwrap_or(1.0);
+                kf.aims.push(AimRule {
+                    link,
+                    target_world,
+                    weight,
+                });
+                Ok(RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    kf,
+                    clip: None,
+                    lint_cfg: lc,
+                })
+            }
+            "solve_keys" => {
+                let RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    mut kf,
+                    lint_cfg: lc,
+                    ..
+                } = input
+                else {
+                    return Err("solve_keys() must follow animate()".into());
+                };
+                if let Some(spd) = get_kw(&call.args, "in_place_speed")
+                    .or_else(|| get_kw(&call.args, "speed"))
+                    .map(|v| v.as_f64())
+                    .transpose()?
+                {
+                    kf.in_place_speed = Some(spd * sc);
+                }
+                let clip = generate_keyframed_clip(
+                    &rig,
+                    &KeyframeClipSpec {
+                        name: name.clone(),
+                        duration,
+                        fps,
+                        looped,
+                        in_place_speed_mps: kf.in_place_speed,
+                        keys: kf.keys.clone(),
+                        pins: kf.pins.clone(),
+                        couplings: kf.couplings.clone(),
+                        aims: kf.aims.clone(),
+                    },
+                );
+                Ok(RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    kf,
+                    clip: Some(clip),
+                    lint_cfg: lc,
                 })
             }
             "actuate" => {
@@ -1789,6 +2211,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     mut actuates,
+                    kf,
                     lint_cfg: lc,
                     ..
                 } = input
@@ -1851,6 +2274,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    kf,
                     clip: None,
                     lint_cfg: lc,
                 })
@@ -1892,6 +2316,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    kf: KeyframeClipState::default(),
                     clip: Some(clip),
                     lint_cfg: lc,
                 })
@@ -1922,6 +2347,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    kf: KeyframeClipState::default(),
                     clip: Some(clip),
                     lint_cfg: lc,
                 })
@@ -2009,6 +2435,7 @@ impl BoneDryEngine {
                         fps,
                         looped: false,
                         actuates: Vec::new(),
+                        kf: KeyframeClipState::default(),
                         clip: Some(clip),
                         lint_cfg: lc,
                     })
@@ -2064,6 +2491,7 @@ impl BoneDryEngine {
                         fps,
                         looped: false,
                         actuates: Vec::new(),
+                        kf: KeyframeClipState::default(),
                         clip: Some(clip),
                         lint_cfg: lc,
                     })
@@ -2219,6 +2647,7 @@ impl BoneDryEngine {
                     fps: out_fps,
                     looped: false,
                     actuates: Vec::new(),
+                    kf: KeyframeClipState::default(),
                     clip: Some(merged_clip),
                     lint_cfg: lc,
                 })
@@ -2251,6 +2680,21 @@ impl BoneDryEngine {
                     .transpose()?
                     .unwrap_or(0.032)
                     * sc;
+                let arm_drop = get_kw(&call.args, "arm_drop")
+                    .map(|v| v.as_f64())
+                    .transpose()?
+                    .unwrap_or(0.0)
+                    .to_radians();
+                let sway = get_kw(&call.args, "sway")
+                    .map(|v| v.as_f64())
+                    .transpose()?
+                    .unwrap_or(0.018)
+                    * sc;
+                let hip_roll = get_kw(&call.args, "hip_roll")
+                    .map(|v| v.as_f64())
+                    .transpose()?
+                    .unwrap_or(0.0)
+                    .to_radians();
                 let sec_hl = get_kw(&call.args, "secondary_halflife")
                     .map(|v| v.as_f64())
                     .transpose()?
@@ -2262,6 +2706,9 @@ impl BoneDryEngine {
                     lean_gain: lean,
                     bounce_m: bounce,
                     arm_swing_rad: 0.42,
+                    arm_drop_rad: arm_drop,
+                    pelvis_sway_m: sway,
+                    pelvis_roll_rad: hip_roll,
                     secondary_halflife: sec_hl,
                 };
                 let clip = generate_walk_cycle(&rig, name.clone(), fps, &cfg);
@@ -2273,6 +2720,7 @@ impl BoneDryEngine {
                     fps,
                     looped: true,
                     actuates: Vec::new(),
+                    kf: KeyframeClipState::default(),
                     clip: Some(clip),
                     lint_cfg: lc,
                 })
@@ -2315,6 +2763,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    kf: KeyframeClipState::default(),
                     clip: Some(clip),
                     lint_cfg: lc,
                 })
@@ -2332,6 +2781,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    kf,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -2363,6 +2813,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    kf,
                     clip,
                     lint_cfg: lc,
                 })
@@ -2401,6 +2852,7 @@ impl BoneDryEngine {
                     fps,
                     looped: false,
                     actuates: Vec::new(),
+                    kf: KeyframeClipState::default(),
                     clip: Some(out_clip),
                     lint_cfg: LintConfig::default(),
                 })
@@ -2467,6 +2919,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    kf: KeyframeClipState::default(),
                     clip: Some(clip),
                     lint_cfg: lc,
                 })
@@ -2502,6 +2955,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    kf,
                     clip,
                     lint_cfg: lc,
                 } = input
@@ -2511,6 +2965,25 @@ impl BoneDryEngine {
 
                 let base_clip = if let Some(c) = clip {
                     c
+                } else if !kf.keys.is_empty()
+                    || !kf.pins.is_empty()
+                    || !kf.couplings.is_empty()
+                    || !kf.aims.is_empty()
+                {
+                    generate_keyframed_clip(
+                        &rig,
+                        &KeyframeClipSpec {
+                            name: name.clone(),
+                            duration,
+                            fps,
+                            looped,
+                            in_place_speed_mps: kf.in_place_speed,
+                            keys: kf.keys.clone(),
+                            pins: kf.pins.clone(),
+                            couplings: kf.couplings.clone(),
+                            aims: kf.aims.clone(),
+                        },
+                    )
                 } else if !actuates.is_empty() {
                     let mut xpbd_cfg = XpbdConfig::default();
                     if mode == "solver" || mode == "auto" {
@@ -2543,6 +3016,7 @@ impl BoneDryEngine {
                     fps: resolved_clip.fps,
                     looped,
                     actuates: Vec::new(),
+                    kf: KeyframeClipState::default(),
                     clip: Some(resolved_clip),
                     lint_cfg: lc,
                 })
@@ -2556,6 +3030,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    kf,
                     clip,
                     lint_cfg: lc,
                 } = finalized
@@ -2574,6 +3049,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    kf,
                     clip: smoothed,
                     lint_cfg: lc,
                 })

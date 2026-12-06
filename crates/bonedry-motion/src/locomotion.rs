@@ -25,6 +25,12 @@ pub struct StrideWheelConfig {
     pub lean_gain: f64,
     pub bounce_m: f64,
     pub arm_swing_rad: f64,
+    /// Optional arm adduction (radians) lowering A-pose arms naturally toward the sides.
+    pub arm_drop_rad: f64,
+    /// Lateral pelvis weight shift amplitude in meters.
+    pub pelvis_sway_m: f64,
+    /// Optional pelvis roll (radians around +X) onto the planted stance leg.
+    pub pelvis_roll_rad: f64,
     /// Optional Rain World one-way secondary spring halflife for `tail`-tagged chains.
     pub secondary_halflife: f64,
 }
@@ -38,6 +44,9 @@ impl Default for StrideWheelConfig {
             lean_gain: 0.10,
             bounce_m: 0.032,
             arm_swing_rad: 0.42,
+            arm_drop_rad: 0.0,
+            pelvis_sway_m: 0.018,
+            pelvis_roll_rad: 0.0,
             secondary_halflife: 0.09,
         }
     }
@@ -148,11 +157,14 @@ pub fn generate_walk_cycle(
 
         // 1. Pelvis bounce (double frequency, lowest at mid-stance / double-support) + forward lean + hip sway
         let bounce = -cfg.bounce_m * (4.0 * PI * u).cos();
-        let sway_y = 0.018 * (2.0 * PI * u).sin();
+        let sway_y = cfg.pelvis_sway_m * (2.0 * PI * u).sin();
+        // Lateral pelvis weight-shift roll onto the planted stance leg
+        let roll_x = -cfg.pelvis_roll_rad * (2.0 * PI * u).sin();
         let yaw_pelvis = 0.06 * (2.0 * PI * u).cos();
         let pitch_lean = cfg.lean_gain * speed.min(2.5);
         let q_pelvis_delta = Quat::from_axis_angle(Vec3::Z, yaw_pelvis)
             .mul(Quat::from_axis_angle(Vec3::Y, pitch_lean))
+            .mul(Quat::from_axis_angle(Vec3::X, roll_x))
             .normalize();
         let pelvis_tf = Transform {
             pos: pelvis_rest.pos + Vec3::new(0.0, sway_y, bounce),
@@ -231,10 +243,16 @@ pub fn generate_walk_cycle(
         let chest_delta = poses[chest_ref.0].compose(&rig.links[chest_ref.0].rest_world.inverse_rigid());
         for (arm_bones, sign) in [(&arm_l, 1.0f64), (&arm_r, -1.0f64)] {
             let swing_ang = sign * cfg.arm_swing_rad * (2.0 * PI * u).sin();
+            // Optional A-pose adduction lowering arms toward the torso
+            let q_drop = if cfg.arm_drop_rad.abs() > 1e-9 {
+                Quat::from_axis_angle(Vec3::X, -sign * cfg.arm_drop_rad)
+            } else {
+                Quat::IDENTITY
+            };
             if let Some(&uarm) = arm_bones.first() {
                 let (a0_rest, a1_rest) = rest_segs[uarm.0];
                 let shoulder_w = chest_delta.transform_point(a0_rest);
-                let q_swing = Quat::from_axis_angle(Vec3::Y, swing_ang);
+                let q_swing = Quat::from_axis_angle(Vec3::Y, swing_ang).mul(q_drop).normalize();
                 let u_rot = q_swing.mul(rig.links[uarm.0].rest_world.rot).normalize();
                 poses[uarm.0] = Transform::from_pos_rot(shoulder_w, u_rot);
 
@@ -246,6 +264,7 @@ pub fn generate_walk_cycle(
                     let smooth_pos = 0.5 * (swing_ang + (swing_ang * swing_ang + 0.04).sqrt());
                     let elbow_bend = -0.25 - 0.15 * smooth_pos;
                     let f_rot = Quat::from_axis_angle(Vec3::Y, swing_ang + elbow_bend)
+                        .mul(q_drop)
                         .mul(rig.links[farm.0].rest_world.rot)
                         .normalize();
                     poses[farm.0] = Transform::from_pos_rot(elbow_w, f_rot);
