@@ -71,6 +71,14 @@ fn transform_mesh_by(mesh: &TriMesh, tf: &Transform) -> TriMesh {
         .map(|&p| tf.transform_point(p))
         .collect();
     let mut out = TriMesh::new(mesh.name.clone(), positions, mesh.indices.clone());
+    if mesh.normals.len() == mesh.positions.len() {
+        out.normals = mesh
+            .normals
+            .iter()
+            .map(|&n| tf.transform_dir(n).normalize_or_zero())
+            .collect();
+    }
+    out.uvs = mesh.uvs.clone();
     out.material = mesh.material.clone();
     out
 }
@@ -310,6 +318,9 @@ pub fn import_glb_bytes(bytes: &[u8]) -> Result<Vec<ImportedPart>, String> {
                     .unwrap_or_else(|| format!("part_{n_idx}"));
 
                 let mut positions = Vec::new();
+                let mut normals = Vec::new();
+                let mut uvs: Vec<[f32; 2]> = Vec::new();
+                let mut has_normals = true;
                 let mut indices = Vec::new();
                 let mut mat = MaterialPbr::default();
 
@@ -334,6 +345,51 @@ pub fn import_glb_bytes(bytes: &[u8]) -> Result<Vec<ImportedPart>, String> {
                                 read_f32_le(slice, o + 8)? as f64,
                             );
                             positions.push(gltf_to_z_up_vec3(v_yup));
+                        }
+
+                        if let Some(nrm_acc) =
+                            prim["attributes"]["NORMAL"].as_u64().map(|v| v as usize)
+                        {
+                            let (nslice, ncount, ncomp, nstride) =
+                                accessor_slice(&json, bin_bytes, nrm_acc)?;
+                            if ncomp == 5126 && ncount == count {
+                                let nstep = if nstride > 0 { nstride } else { 12 };
+                                for i in 0..ncount {
+                                    let o = i * nstep;
+                                    let n_yup = Vec3::new(
+                                        read_f32_le(nslice, o)? as f64,
+                                        read_f32_le(nslice, o + 4)? as f64,
+                                        read_f32_le(nslice, o + 8)? as f64,
+                                    );
+                                    normals.push(gltf_to_z_up_vec3(n_yup).normalize_or_zero());
+                                }
+                            } else {
+                                has_normals = false;
+                            }
+                        } else {
+                            has_normals = false;
+                        }
+
+                        if let Some(uv_acc) =
+                            prim["attributes"]["TEXCOORD_0"].as_u64().map(|v| v as usize)
+                        {
+                            let (uslice, ucount, ucomp, ustride) =
+                                accessor_slice(&json, bin_bytes, uv_acc)?;
+                            if ucomp == 5126 && ucount == count {
+                                uvs.resize(base_v as usize, [0.0, 0.0]);
+                                let ustep = if ustride > 0 { ustride } else { 8 };
+                                for i in 0..ucount {
+                                    let o = i * ustep;
+                                    uvs.push([
+                                        read_f32_le(uslice, o)?,
+                                        read_f32_le(uslice, o + 4)?,
+                                    ]);
+                                }
+                            } else if !uvs.is_empty() {
+                                uvs.resize(positions.len(), [0.0, 0.0]);
+                            }
+                        } else if !uvs.is_empty() {
+                            uvs.resize(positions.len(), [0.0, 0.0]);
                         }
 
                         if let Some(idx_acc) = prim["indices"].as_u64().map(|v| v as usize) {
@@ -365,22 +421,53 @@ pub fn import_glb_bytes(bytes: &[u8]) -> Result<Vec<ImportedPart>, String> {
                                 if let Some(mname) = mv["name"].as_str() {
                                     mat.name = mname.to_string();
                                 }
+                                let extract_tex = |tex_info: &Value| -> Option<(Vec<u8>, String)> {
+                                    let ti = tex_info["index"].as_u64()? as usize;
+                                    let tex = json["textures"].get(ti)?;
+                                    let ii = tex["source"].as_u64()? as usize;
+                                    let img = json["images"].get(ii)?;
+                                    let bv_idx = img["bufferView"].as_u64()? as usize;
+                                    let bv = json["bufferViews"].get(bv_idx)?;
+                                    let bv_off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
+                                    let bv_len = bv["byteLength"].as_u64().unwrap_or(0) as usize;
+                                    let slice = bin_bytes.get(bv_off..bv_off + bv_len)?;
+                                    let mime = img["mimeType"]
+                                        .as_str()
+                                        .unwrap_or("image/png")
+                                        .to_string();
+                                    Some((slice.to_vec(), mime))
+                                };
                                 let pbr = &mv["pbrMetallicRoughness"];
+                                mat.base_color_image = extract_tex(&pbr["baseColorTexture"]);
+                                mat.metallic_roughness_image =
+                                    extract_tex(&pbr["metallicRoughnessTexture"]);
+                                mat.normal_image = extract_tex(&mv["normalTexture"]);
+                                mat.occlusion_image = extract_tex(&mv["occlusionTexture"]);
+                                let has_any_tex = mat.base_color_image.is_some()
+                                    || mat.metallic_roughness_image.is_some()
+                                    || mat.normal_image.is_some()
+                                    || mat.occlusion_image.is_some();
                                 if let Some(cf) = pbr["baseColorFactor"].as_array() {
                                     if cf.len() == 4 {
                                         mat.base_color = [
-                                            cf[0].as_f64().unwrap_or(0.7) as f32,
-                                            cf[1].as_f64().unwrap_or(0.7) as f32,
-                                            cf[2].as_f64().unwrap_or(0.7) as f32,
+                                            cf[0].as_f64().unwrap_or(1.0) as f32,
+                                            cf[1].as_f64().unwrap_or(1.0) as f32,
+                                            cf[2].as_f64().unwrap_or(1.0) as f32,
                                             cf[3].as_f64().unwrap_or(1.0) as f32,
                                         ];
                                     }
+                                } else if has_any_tex {
+                                    mat.base_color = [1.0, 1.0, 1.0, 1.0];
                                 }
                                 if let Some(mf) = pbr["metallicFactor"].as_f64() {
                                     mat.metallic = mf as f32;
+                                } else if has_any_tex {
+                                    mat.metallic = 1.0;
                                 }
                                 if let Some(rf) = pbr["roughnessFactor"].as_f64() {
                                     mat.roughness = rf as f32;
+                                } else if has_any_tex {
+                                    mat.roughness = 1.0;
                                 }
                             }
                         }
@@ -388,6 +475,12 @@ pub fn import_glb_bytes(bytes: &[u8]) -> Result<Vec<ImportedPart>, String> {
                 }
 
                 let mut tri_mesh = TriMesh::new(name.clone(), positions, indices);
+                if has_normals && normals.len() == tri_mesh.positions.len() {
+                    tri_mesh.normals = normals;
+                }
+                if uvs.len() == tri_mesh.positions.len() {
+                    tri_mesh.uvs = uvs;
+                }
                 tri_mesh.material = mat;
 
                 let mut rest_zup = Transform {

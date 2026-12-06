@@ -1,6 +1,7 @@
 use crate::coords::{z_up_to_gltf_quat, z_up_to_gltf_vec3};
 use bonedry_core::{
-    Clip, ExportArtifact, ExportContext, ExporterAddon, Quat, RigGraph, Vec3,
+    Clip, ExportArtifact, ExportContext, ExporterAddon, MaterialPbr, Quat, RigGraph, TriMesh,
+    Vec3,
 };
 use serde_json::{json, Value};
 
@@ -120,6 +121,49 @@ impl BinBuilder {
         acc_idx
     }
 
+    fn push_vec2_f32(&mut self, vals: &[[f32; 2]], target: Option<u32>) -> usize {
+        self.align4();
+        let byte_offset = self.data.len();
+        for v in vals {
+            for &c in v {
+                self.data.extend_from_slice(&c.to_le_bytes());
+            }
+        }
+        let byte_length = self.data.len() - byte_offset;
+        let bv_idx = self.buffer_views.len();
+        let mut bv = json!({
+            "buffer": 0,
+            "byteOffset": byte_offset,
+            "byteLength": byte_length
+        });
+        if let Some(t) = target {
+            bv["target"] = json!(t);
+        }
+        self.buffer_views.push(bv);
+        let acc_idx = self.accessors.len();
+        self.accessors.push(json!({
+            "bufferView": bv_idx,
+            "componentType": 5126,
+            "count": vals.len(),
+            "type": "VEC2"
+        }));
+        acc_idx
+    }
+
+    fn push_raw_bytes(&mut self, bytes: &[u8]) -> usize {
+        self.align4();
+        let byte_offset = self.data.len();
+        self.data.extend_from_slice(bytes);
+        let byte_length = self.data.len() - byte_offset;
+        let bv_idx = self.buffer_views.len();
+        self.buffer_views.push(json!({
+            "buffer": 0,
+            "byteOffset": byte_offset,
+            "byteLength": byte_length
+        }));
+        bv_idx
+    }
+
     fn push_vec4_u16(&mut self, vals: &[[u16; 4]], target: Option<u32>) -> usize {
         self.align4();
         let byte_offset = self.data.len();
@@ -201,6 +245,106 @@ impl BinBuilder {
     }
 }
 
+fn emit_material(
+    bin: &mut BinBuilder,
+    materials: &mut Vec<Value>,
+    images: &mut Vec<Value>,
+    textures: &mut Vec<Value>,
+    mat: &MaterialPbr,
+) -> usize {
+    let push_tex = |bin: &mut BinBuilder,
+                    images: &mut Vec<Value>,
+                    textures: &mut Vec<Value>,
+                    bytes: &[u8],
+                    mime: &str|
+     -> usize {
+        let bv = bin.push_raw_bytes(bytes);
+        let img_idx = images.len();
+        images.push(json!({
+            "bufferView": bv,
+            "mimeType": mime
+        }));
+        let tex_idx = textures.len();
+        textures.push(json!({
+            "sampler": 0,
+            "source": img_idx
+        }));
+        tex_idx
+    };
+
+    let mat_idx = materials.len();
+    let mut pbr = json!({
+        "baseColorFactor": mat.base_color,
+        "metallicFactor": mat.metallic,
+        "roughnessFactor": mat.roughness
+    });
+    if let Some((ref img_bytes, ref mime)) = mat.base_color_image {
+        let tex_idx = push_tex(bin, images, textures, img_bytes, mime);
+        pbr["baseColorTexture"] = json!({ "index": tex_idx });
+    }
+    if let Some((ref img_bytes, ref mime)) = mat.metallic_roughness_image {
+        let tex_idx = push_tex(bin, images, textures, img_bytes, mime);
+        pbr["metallicRoughnessTexture"] = json!({ "index": tex_idx });
+    }
+    let mut mat_obj = json!({
+        "name": mat.name,
+        "pbrMetallicRoughness": pbr
+    });
+    if let Some((ref img_bytes, ref mime)) = mat.normal_image {
+        let tex_idx = push_tex(bin, images, textures, img_bytes, mime);
+        mat_obj["normalTexture"] = json!({ "index": tex_idx });
+    }
+    if let Some((ref img_bytes, ref mime)) = mat.occlusion_image {
+        let tex_idx = push_tex(bin, images, textures, img_bytes, mime);
+        mat_obj["occlusionTexture"] = json!({ "index": tex_idx, "strength": 1.0 });
+    }
+    materials.push(mat_obj);
+    mat_idx
+}
+
+fn push_mesh_geometry(
+    bin: &mut BinBuilder,
+    mesh: &TriMesh,
+    skin_attrs: Option<(usize, usize)>,
+    mat_idx: usize,
+    mesh_name: &str,
+) -> Value {
+    let pos_data: Vec<[f32; 3]> = mesh
+        .positions
+        .iter()
+        .map(|&p| z_up_to_gltf_vec3(p).to_f32_array())
+        .collect();
+    let nrm_data: Vec<[f32; 3]> = mesh
+        .normals
+        .iter()
+        .map(|&n| z_up_to_gltf_vec3(n).normalize_or_zero().to_f32_array())
+        .collect();
+    let pos_acc = bin.push_vec3_f32(&pos_data, Some(34962), true);
+    let nrm_acc = bin.push_vec3_f32(&nrm_data, Some(34962), false);
+    let idx_acc = bin.push_indices_u32(&mesh.indices);
+
+    let mut attributes = json!({
+        "POSITION": pos_acc,
+        "NORMAL": nrm_acc
+    });
+    if !mesh.uvs.is_empty() && mesh.uvs.len() == mesh.positions.len() {
+        let uv_acc = bin.push_vec2_f32(&mesh.uvs, Some(34962));
+        attributes["TEXCOORD_0"] = json!(uv_acc);
+    }
+    if let Some((jnt_acc, wgt_acc)) = skin_attrs {
+        attributes["JOINTS_0"] = json!(jnt_acc);
+        attributes["WEIGHTS_0"] = json!(wgt_acc);
+    }
+    json!({
+        "name": mesh_name,
+        "primitives": [{
+            "attributes": attributes,
+            "indices": idx_acc,
+            "material": mat_idx
+        }]
+    })
+}
+
 /// Export `rig` + optional baked `clip` to a self-contained glTF 2.0 `.glb` binary.
 /// Automatically converts Z-up -> glTF RH Y-up and enforces quaternion hemisphere continuity.
 pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, String> {
@@ -208,6 +352,8 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
     let mut nodes: Vec<Value> = Vec::new();
     let mut meshes: Vec<Value> = Vec::new();
     let mut materials: Vec<Value> = Vec::new();
+    let mut images: Vec<Value> = Vec::new();
+    let mut textures: Vec<Value> = Vec::new();
     let mut root_children: Vec<usize> = Vec::new();
 
     // Node 0: assembly root
@@ -235,42 +381,9 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
         });
 
         if let Some(ref mesh) = link.mesh {
-            let pos_data: Vec<[f32; 3]> = mesh
-                .positions
-                .iter()
-                .map(|&p| z_up_to_gltf_vec3(p).to_f32_array())
-                .collect();
-            let nrm_data: Vec<[f32; 3]> = mesh
-                .normals
-                .iter()
-                .map(|&n| z_up_to_gltf_vec3(n).normalize_or_zero().to_f32_array())
-                .collect();
-            let pos_acc = bin.push_vec3_f32(&pos_data, Some(34962), true);
-            let nrm_acc = bin.push_vec3_f32(&nrm_data, Some(34962), false);
-            let idx_acc = bin.push_indices_u32(&mesh.indices);
-
-            let mat_idx = materials.len();
-            materials.push(json!({
-                "name": mesh.material.name,
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": mesh.material.base_color,
-                    "metallicFactor": mesh.material.metallic,
-                    "roughnessFactor": mesh.material.roughness
-                }
-            }));
-
+            let mat_idx = emit_material(&mut bin, &mut materials, &mut images, &mut textures, &mesh.material);
             let mesh_idx = meshes.len();
-            meshes.push(json!({
-                "name": mesh.name,
-                "primitives": [{
-                    "attributes": {
-                        "POSITION": pos_acc,
-                        "NORMAL": nrm_acc
-                    },
-                    "indices": idx_acc,
-                    "material": mat_idx
-                }]
-            }));
+            meshes.push(push_mesh_geometry(&mut bin, mesh, None, mat_idx, &mesh.name));
             node["mesh"] = json!(mesh_idx);
         }
 
@@ -323,48 +436,23 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
     // Milestone 2: Export glTF 2.0 `skins` (`JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`)
     let mut skins: Vec<Value> = Vec::new();
     for sm in &rig.skinned_meshes {
-        let pos_data: Vec<[f32; 3]> = sm
-            .mesh
-            .positions
-            .iter()
-            .map(|&p| z_up_to_gltf_vec3(p).to_f32_array())
-            .collect();
-        let nrm_data: Vec<[f32; 3]> = sm
-            .mesh
-            .normals
-            .iter()
-            .map(|&n| z_up_to_gltf_vec3(n).normalize_or_zero().to_f32_array())
-            .collect();
-        let pos_acc = bin.push_vec3_f32(&pos_data, Some(34962), true);
-        let nrm_acc = bin.push_vec3_f32(&nrm_data, Some(34962), false);
         let jnt_acc = bin.push_vec4_u16(&sm.joints, Some(34962));
         let wgt_acc = bin.push_vec4_f32(&sm.weights, Some(34962));
-        let idx_acc = bin.push_indices_u32(&sm.mesh.indices);
-
-        let mat_idx = materials.len();
-        materials.push(json!({
-            "name": sm.mesh.material.name,
-            "pbrMetallicRoughness": {
-                "baseColorFactor": sm.mesh.material.base_color,
-                "metallicFactor": sm.mesh.material.metallic,
-                "roughnessFactor": sm.mesh.material.roughness
-            }
-        }));
-
+        let mat_idx = emit_material(
+            &mut bin,
+            &mut materials,
+            &mut images,
+            &mut textures,
+            &sm.mesh.material,
+        );
         let mesh_idx = meshes.len();
-        meshes.push(json!({
-            "name": sm.name,
-            "primitives": [{
-                "attributes": {
-                    "POSITION": pos_acc,
-                    "NORMAL": nrm_acc,
-                    "JOINTS_0": jnt_acc,
-                    "WEIGHTS_0": wgt_acc
-                },
-                "indices": idx_acc,
-                "material": mat_idx
-            }]
-        }));
+        meshes.push(push_mesh_geometry(
+            &mut bin,
+            &sm.mesh,
+            Some((jnt_acc, wgt_acc)),
+            mat_idx,
+            &sm.name,
+        ));
 
         // Build column-major glTF Y-up inverseBindMatrices (MAT4)
         let mut ibms: Vec<[f32; 16]> = Vec::with_capacity(sm.inverse_bind_transforms.len());
@@ -534,39 +622,21 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
         let Some(&p_node) = link_node_idx.get(prop.parent.0) else {
             continue;
         };
-        let pos_data: Vec<[f32; 3]> = prop
-            .mesh
-            .positions
-            .iter()
-            .map(|&p| z_up_to_gltf_vec3(p).to_f32_array())
-            .collect();
-        let nrm_data: Vec<[f32; 3]> = prop
-            .mesh
-            .normals
-            .iter()
-            .map(|&n| z_up_to_gltf_vec3(n).normalize_or_zero().to_f32_array())
-            .collect();
-        let pos_acc = bin.push_vec3_f32(&pos_data, Some(34962), true);
-        let nrm_acc = bin.push_vec3_f32(&nrm_data, Some(34962), false);
-        let idx_acc = bin.push_indices_u32(&prop.mesh.indices);
-        let mat_idx = materials.len();
-        materials.push(json!({
-            "name": prop.mesh.material.name,
-            "pbrMetallicRoughness": {
-                "baseColorFactor": prop.mesh.material.base_color,
-                "metallicFactor": prop.mesh.material.metallic,
-                "roughnessFactor": prop.mesh.material.roughness
-            }
-        }));
+        let mat_idx = emit_material(
+            &mut bin,
+            &mut materials,
+            &mut images,
+            &mut textures,
+            &prop.mesh.material,
+        );
         let mesh_idx = meshes.len();
-        meshes.push(json!({
-            "name": prop.name,
-            "primitives": [{
-                "attributes": { "POSITION": pos_acc, "NORMAL": nrm_acc },
-                "indices": idx_acc,
-                "material": mat_idx
-            }]
-        }));
+        meshes.push(push_mesh_geometry(
+            &mut bin,
+            &prop.mesh,
+            None,
+            mat_idx,
+            &prop.name,
+        ));
         let t_y = z_up_to_gltf_vec3(prop.local_offset).to_f32_array();
         let r_y = z_up_to_gltf_quat(prop.local_rot).normalize().to_xyzw_f32();
         let ep_node = nodes.len();
@@ -762,6 +832,16 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
         "bufferViews": bin.buffer_views,
         "accessors": bin.accessors
     });
+    if !images.is_empty() {
+        gltf["samplers"] = json!([{
+            "magFilter": 9729,
+            "minFilter": 9987,
+            "wrapS": 10497,
+            "wrapT": 10497
+        }]);
+        gltf["images"] = json!(images);
+        gltf["textures"] = json!(textures);
+    }
     if !skins.is_empty() {
         gltf["skins"] = json!(skins);
     }
@@ -811,5 +891,71 @@ impl ExporterAddon for GlbExporter {
             bytes,
             mime: "model/gltf-binary".into(),
         }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::export_glb_bytes;
+    use crate::glb_import::import_glb_bytes;
+    use bonedry_core::{Link, LinkId, MassProperties, RigGraph, SkinBinding, Transform, TriMesh};
+    use serde_json::Value;
+
+    #[test]
+    fn gltf_pbr_textures_and_uvs_survive_export_import_roundtrip() {
+        let mut mesh = TriMesh::make_box("textured_cube", 0.4, 0.4, 0.4);
+        mesh.uvs = vec![
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+            [0.0, 0.0],
+            [1.0, 0.0],
+            [1.0, 1.0],
+            [0.0, 1.0],
+        ];
+        // Minimal valid 1x1 PNG bytes (header + payload) for byte-exact round-trip check
+        let dummy_png = b"\x89PNG\r\n\x1a\nTESTPNG".to_vec();
+        mesh.material.base_color_image = Some((dummy_png.clone(), "image/png".to_string()));
+        mesh.material.normal_image = Some((b"\x89PNG\r\n\x1a\nNRM".to_vec(), "image/png".into()));
+        mesh.material.occlusion_image = Some((b"\x89PNG\r\n\x1a\nAO".to_vec(), "image/png".into()));
+        mesh.material.metallic_roughness_image =
+            Some((b"\x89PNG\r\n\x1a\nORM".to_vec(), "image/png".into()));
+
+        let mut rig = RigGraph::new("pbr_roundtrip");
+        rig.links.push(Link {
+            id: LinkId(0),
+            name: "root".into(),
+            mesh: Some(std::sync::Arc::new(mesh)),
+            collision_hulls: Vec::new(),
+            lod_meshes: Vec::new(),
+            rest_world: Transform::IDENTITY,
+            bone_tail_local: None,
+            inertial: MassProperties::default(),
+            is_static: false,
+            tags: Vec::new(),
+            skin: SkinBinding::Rigid { link_id: LinkId(0) },
+        });
+
+        let glb = export_glb_bytes(&rig, None).expect("export glb");
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let gltf: Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+        assert!(gltf["meshes"][0]["primitives"][0]["attributes"]["TEXCOORD_0"].is_u64());
+        assert_eq!(gltf["images"].as_array().map(|a| a.len()), Some(4));
+        assert!(gltf["materials"][0]["pbrMetallicRoughness"]["baseColorTexture"]["index"].is_u64());
+        assert!(gltf["materials"][0]["pbrMetallicRoughness"]["metallicRoughnessTexture"]["index"].is_u64());
+        assert!(gltf["materials"][0]["normalTexture"]["index"].is_u64());
+        assert!(gltf["materials"][0]["occlusionTexture"]["index"].is_u64());
+
+        let imported = import_glb_bytes(&glb).expect("re-import glb");
+        assert_eq!(imported.len(), 1);
+        assert_eq!(imported[0].mesh.uvs.len(), 8);
+        assert_eq!(
+            imported[0].mesh.material.base_color_image.as_ref().map(|p| &p.0),
+            Some(&dummy_png)
+        );
+        assert!(imported[0].mesh.material.normal_image.is_some());
+        assert!(imported[0].mesh.material.occlusion_image.is_some());
+        assert!(imported[0].mesh.material.metallic_roughness_image.is_some());
     }
 }

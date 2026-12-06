@@ -21,6 +21,7 @@ pub fn mesh_to_ue5_cm(mesh: &TriMesh) -> TriMesh {
     let positions = mesh.positions.iter().map(|&p| z_up_m_to_ue5_cm(p)).collect();
     let indices = mesh.indices.iter().map(|&[a, b, c]| [a, c, b]).collect();
     let mut out = TriMesh::new(mesh.name.clone(), positions, indices);
+    out.uvs = mesh.uvs.clone();
     out.material = mesh.material.clone();
     out
 }

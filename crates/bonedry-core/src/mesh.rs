@@ -26,6 +26,14 @@ pub struct MaterialPbr {
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    #[serde(default)]
+    pub base_color_image: Option<(Vec<u8>, String)>,
+    #[serde(default)]
+    pub normal_image: Option<(Vec<u8>, String)>,
+    #[serde(default)]
+    pub occlusion_image: Option<(Vec<u8>, String)>,
+    #[serde(default)]
+    pub metallic_roughness_image: Option<(Vec<u8>, String)>,
 }
 
 impl Default for MaterialPbr {
@@ -35,6 +43,10 @@ impl Default for MaterialPbr {
             base_color: [0.68, 0.72, 0.78, 1.0],
             metallic: 0.35,
             roughness: 0.45,
+            base_color_image: None,
+            normal_image: None,
+            occlusion_image: None,
+            metallic_roughness_image: None,
         }
     }
 }
@@ -44,6 +56,8 @@ pub struct TriMesh {
     pub name: String,
     pub positions: Vec<Vec3>,
     pub normals: Vec<Vec3>,
+    #[serde(default)]
+    pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<[u32; 3]>,
     pub material: MaterialPbr,
 }
@@ -54,6 +68,7 @@ impl TriMesh {
             name: name.into(),
             positions,
             normals: Vec::new(),
+            uvs: Vec::new(),
             indices,
             material: MaterialPbr::default(),
         };
@@ -143,6 +158,7 @@ impl TriMesh {
             name: self.name.clone(),
             positions,
             normals,
+            uvs: self.uvs.clone(),
             indices: self.indices.clone(),
             material: self.material.clone(),
         }
@@ -391,6 +407,11 @@ impl TriMesh {
     pub fn merge_all(name: impl Into<String>, meshes: &[TriMesh]) -> Self {
         let mut positions = Vec::new();
         let mut indices = Vec::new();
+        let preserve_uvs = !meshes.is_empty()
+            && meshes
+                .iter()
+                .all(|m| m.uvs.len() == m.positions.len() && !m.uvs.is_empty());
+        let mut uvs = Vec::new();
         let mut mat = MaterialPbr::default();
         if let Some(first) = meshes.first() {
             mat = first.material.clone();
@@ -398,11 +419,15 @@ impl TriMesh {
         for m in meshes {
             let base = positions.len() as u32;
             positions.extend_from_slice(&m.positions);
+            if preserve_uvs {
+                uvs.extend_from_slice(&m.uvs);
+            }
             for &[a, b, c] in &m.indices {
                 indices.push([base + a, base + b, base + c]);
             }
         }
         let mut out = Self::new(name, positions, indices);
+        out.uvs = uvs;
         out.material = mat;
         out
     }
@@ -449,6 +474,7 @@ impl TriMesh {
             base_color: [0.34, 0.62, 0.78, 1.0],
             metallic: 0.08,
             roughness: 0.62,
+            ..Default::default()
         };
         merged
     }
