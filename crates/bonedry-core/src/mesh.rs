@@ -34,6 +34,12 @@ pub struct MaterialPbr {
     pub occlusion_image: Option<(Vec<u8>, String)>,
     #[serde(default)]
     pub metallic_roughness_image: Option<(Vec<u8>, String)>,
+    #[serde(default)]
+    pub alpha_mode: Option<String>,
+    #[serde(default)]
+    pub alpha_cutoff: Option<f32>,
+    #[serde(default)]
+    pub double_sided: bool,
 }
 
 impl Default for MaterialPbr {
@@ -47,6 +53,9 @@ impl Default for MaterialPbr {
             normal_image: None,
             occlusion_image: None,
             metallic_roughness_image: None,
+            alpha_mode: None,
+            alpha_cutoff: None,
+            double_sided: false,
         }
     }
 }
