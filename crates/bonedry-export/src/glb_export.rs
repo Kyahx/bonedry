@@ -298,6 +298,17 @@ fn emit_material(
         let tex_idx = push_tex(bin, images, textures, img_bytes, mime);
         mat_obj["occlusionTexture"] = json!({ "index": tex_idx, "strength": 1.0 });
     }
+    if let Some(ref am) = mat.alpha_mode {
+        mat_obj["alphaMode"] = json!(am);
+        if am == "MASK" {
+            if let Some(ac) = mat.alpha_cutoff {
+                mat_obj["alphaCutoff"] = json!(ac);
+            }
+        }
+    }
+    if mat.double_sided {
+        mat_obj["doubleSided"] = json!(true);
+    }
     materials.push(mat_obj);
     mat_idx
 }
@@ -957,5 +968,168 @@ mod tests {
         assert!(imported[0].mesh.material.normal_image.is_some());
         assert!(imported[0].mesh.material.occlusion_image.is_some());
         assert!(imported[0].mesh.material.metallic_roughness_image.is_some());
+    }
+
+    #[test]
+    fn gltf_alpha_modes_and_double_sided_roundtrip() {
+        let mut mask_mesh = TriMesh::make_box("card_mask", 0.2, 0.2, 0.02);
+        mask_mesh.material.name = "foliage_card".into();
+        mask_mesh.material.alpha_mode = Some("MASK".into());
+        mask_mesh.material.alpha_cutoff = Some(0.45);
+        mask_mesh.material.double_sided = true;
+
+        let mut blend_mesh = TriMesh::make_box("shell_blend", 0.2, 0.2, 0.2);
+        blend_mesh.material.name = "clear_shell".into();
+        blend_mesh.material.base_color = [1.0, 1.0, 1.0, 0.12];
+        blend_mesh.material.alpha_mode = Some("BLEND".into());
+        blend_mesh.material.alpha_cutoff = Some(0.5);
+
+        let mut opaque_mesh = TriMesh::make_box("solid_opaque", 0.2, 0.2, 0.2);
+        opaque_mesh.material.name = "solid_body".into();
+
+        let mk_link = |idx: usize, name: &str, mesh: TriMesh| Link {
+            id: LinkId(idx),
+            name: name.into(),
+            mesh: Some(std::sync::Arc::new(mesh)),
+            collision_hulls: Vec::new(),
+            lod_meshes: Vec::new(),
+            rest_world: Transform::IDENTITY,
+            bone_tail_local: None,
+            inertial: MassProperties::default(),
+            is_static: false,
+            tags: Vec::new(),
+            skin: SkinBinding::Rigid { link_id: LinkId(idx) },
+        };
+
+        let mut rig = RigGraph::new("alpha_roundtrip");
+        rig.links.push(mk_link(0, "mask_part", mask_mesh));
+        rig.links.push(mk_link(1, "blend_part", blend_mesh));
+        rig.links.push(mk_link(2, "opaque_part", opaque_mesh));
+
+        let glb = export_glb_bytes(&rig, None).expect("export glb");
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let gltf: Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+        let mats = gltf["materials"].as_array().unwrap();
+        assert_eq!(mats[0]["alphaMode"], "MASK");
+        assert!((mats[0]["alphaCutoff"].as_f64().unwrap() - 0.45).abs() < 1e-6);
+        assert_eq!(mats[0]["doubleSided"], true);
+        assert_eq!(mats[1]["alphaMode"], "BLEND");
+        assert!(mats[1].get("alphaCutoff").is_none());
+        assert!(mats[1].get("doubleSided").is_none());
+        assert!(mats[2].get("alphaMode").is_none());
+        assert!(mats[2].get("alphaCutoff").is_none());
+        assert!(mats[2].get("doubleSided").is_none());
+
+        let imported = import_glb_bytes(&glb).expect("re-import glb");
+        assert_eq!(imported.len(), 3);
+        assert_eq!(imported[0].mesh.material.alpha_mode.as_deref(), Some("MASK"));
+        assert!((imported[0].mesh.material.alpha_cutoff.unwrap() - 0.45).abs() < 1e-6);
+        assert!(imported[0].mesh.material.double_sided);
+        assert_eq!(imported[1].mesh.material.alpha_mode.as_deref(), Some("BLEND"));
+        assert!((imported[1].mesh.material.base_color[3] - 0.12).abs() < 1e-6);
+        assert!(imported[1].mesh.material.alpha_cutoff.is_none());
+        assert!(!imported[1].mesh.material.double_sided);
+        assert!(imported[2].mesh.material.alpha_mode.is_none());
+        assert!(!imported[2].mesh.material.double_sided);
+    }
+
+    #[test]
+    fn gltf_multi_primitive_materials_split_on_import() {
+        let mut bin = Vec::new();
+        let verts: [[f32; 3]; 6] = [
+            [0.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            [1.0, 0.0, 1.0],
+            [0.0, 1.0, 1.0],
+        ];
+        for v in verts {
+            for f in v {
+                bin.extend_from_slice(&f.to_le_bytes());
+            }
+        }
+        let idx_offset = bin.len();
+        for i in [0u16, 1, 2, 3, 4, 5] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        while bin.len() % 4 != 0 {
+            bin.push(0);
+        }
+
+        let gltf = serde_json::json!({
+            "asset": { "version": "2.0" },
+            "scene": 0,
+            "scenes": [{ "nodes": [0] }],
+            "nodes": [{ "name": "layered_prop", "mesh": 0 }],
+            "meshes": [{
+                "name": "layered_prop",
+                "primitives": [
+                    { "attributes": { "POSITION": 0 }, "indices": 1, "material": 0 },
+                    { "attributes": { "POSITION": 0 }, "indices": 2, "material": 1 }
+                ]
+            }],
+            "materials": [
+                {
+                    "name": "mat_a",
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [0.8, 0.2, 0.2, 1.0],
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 0.9
+                    }
+                },
+                {
+                    "name": "mat_b",
+                    "alphaMode": "BLEND",
+                    "doubleSided": true,
+                    "pbrMetallicRoughness": {
+                        "baseColorFactor": [1.0, 1.0, 1.0, 0.2],
+                        "metallicFactor": 0.0,
+                        "roughnessFactor": 0.1
+                    }
+                }
+            ],
+            "buffers": [{ "byteLength": bin.len() }],
+            "bufferViews": [
+                { "buffer": 0, "byteOffset": 0, "byteLength": idx_offset },
+                { "buffer": 0, "byteOffset": idx_offset, "byteLength": 6 },
+                { "buffer": 0, "byteOffset": idx_offset + 6, "byteLength": 6 }
+            ],
+            "accessors": [
+                { "bufferView": 0, "componentType": 5126, "count": 6, "type": "VEC3" },
+                { "bufferView": 1, "componentType": 5123, "count": 3, "type": "SCALAR" },
+                { "bufferView": 2, "componentType": 5123, "count": 3, "type": "SCALAR" }
+            ]
+        });
+
+        let mut json_bytes = serde_json::to_vec(&gltf).unwrap();
+        while !json_bytes.len().is_multiple_of(4) {
+            json_bytes.push(b' ');
+        }
+        let total_len = 12 + 8 + json_bytes.len() + 8 + bin.len();
+        let mut glb = Vec::with_capacity(total_len);
+        glb.extend_from_slice(b"glTF");
+        glb.extend_from_slice(&2u32.to_le_bytes());
+        glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+        glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
+        glb.extend_from_slice(&json_bytes);
+        glb.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
+        glb.extend_from_slice(&bin);
+
+        let imported = import_glb_bytes(&glb).expect("import multi-primitive glb");
+        assert_eq!(imported.len(), 2);
+        assert_eq!(imported[0].name, "layered_prop__mat_a");
+        assert_eq!(imported[0].mesh.indices.len(), 1);
+        assert!((imported[0].mesh.material.base_color[0] - 0.8).abs() < 1e-6);
+        assert!(imported[0].mesh.material.alpha_mode.is_none());
+        assert!(!imported[0].mesh.material.double_sided);
+
+        assert_eq!(imported[1].name, "layered_prop__mat_b");
+        assert_eq!(imported[1].mesh.indices.len(), 1);
+        assert!((imported[1].mesh.material.base_color[3] - 0.2).abs() < 1e-6);
+        assert_eq!(imported[1].mesh.material.alpha_mode.as_deref(), Some("BLEND"));
+        assert!(imported[1].mesh.material.double_sided);
     }
 }
