@@ -49,6 +49,7 @@ pub fn build_rootcause_tree_rig(
         base_color: [0.32, 0.56, 0.34, 1.0],
         metallic: 0.0,
         roughness: 0.78,
+        ..Default::default()
     };
 
     let all_bones: Vec<_> = rig.links.iter().map(|l| l.id).collect();

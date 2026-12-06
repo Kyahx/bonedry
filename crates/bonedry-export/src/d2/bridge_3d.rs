@@ -69,6 +69,7 @@ pub fn extrude_mesh2d_to_3d(mesh: &Mesh2D, depth: f64) -> TriMesh {
         base_color: mesh.style.fill,
         metallic: 0.12,
         roughness: 0.55,
+        ..Default::default()
     };
     out
 }
