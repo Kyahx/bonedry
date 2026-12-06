@@ -110,6 +110,8 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "loop_pin_2d",
     "loop_weld",
     "mirror_clip",
+    "morph",
+    "morph_key",
     "pack_clips",
     "pair_scene",
     "part_biped",
@@ -264,6 +266,7 @@ Ragdoll, Synced Duels, Facial, Props & Engine Packs:
   ragdoll_death(at=0.15, duration=0.85, impulse=(-3.0,0.2,1.5))
   pair_scene(clip_a, clip_b, offset_a=(-0.6,0,0), yaw_a=0, offset_b=(0.7,0,0), yaw_b=180, sync_hitbox=true)
   blink_cycle(interval=2.6, duration=0.18) | lip_sync("Hold the line!", at=0.05, cps=12)
+  morph(name="blink", at=(x,y,z), radius=0.04, delta=(dx,dy,dz), mirror_y=true) | morph_key(t=0.5, target="blink", weight=1.0, ease="smoothstep")
   event("vfx_slash", at=0.28, value="impact") | hitbox("slash", bone="forearm_R", from=0.18, to=0.35, radius=0.22, damage=30, kind="hitbox"|"hurtbox"|"iframe")
   swap_slot("slot_head", at=0.16, attachment="battle_cry") | root_motion("extract"|"in_place") | pack_clips([slash, idle, walk, run])
   state_machine(entry="idle", transitions=[("idle","run",0.15,"speed>0.5")])

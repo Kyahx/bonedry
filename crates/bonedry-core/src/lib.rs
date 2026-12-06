@@ -14,7 +14,7 @@ pub use addon::{
     AddonManifest, BoneDryAddon, ExportArtifact, ExportContext, ExportContext2D, ExporterAddon,
     LintIssue, LintReport, LintRuleAddon, LintSeverity, RigProfileAddon, SweptCollision,
 };
-pub use clip::{Clip, JointTrack, LinkTrack};
+pub use clip::{Clip, JointTrack, LinkTrack, MorphTrack};
 pub use cloth::{
     ClothGarment3D, ClothMaterial, ClothPin3D, ClothTrack3D, GroomCurves3D, GroomTrack3D,
 };
@@ -31,7 +31,7 @@ pub use d2::{
     TransformConstraint2D, Vec2,
 };
 pub use math::{Aabb, DMat, Mat3, Quat, ThinSvd, Transform, Vec3};
-pub use mesh::{Axis, MaterialPbr, TriMesh};
+pub use mesh::{Axis, MaterialPbr, MorphTarget, TriMesh};
 pub use rig::{
     ActuatorSpec, DeformMode, EqualityConstraint, Joint, JointId, JointKind, Link, LinkId,
     MassProperties, PistonSpec, RigGraph, SkinBinding, SkinnedMesh, TendonSpec,

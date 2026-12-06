@@ -322,6 +322,7 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
 
     // Milestone 2: Export glTF 2.0 `skins` (`JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`)
     let mut skins: Vec<Value> = Vec::new();
+    let mut skinned_node_idxs: Vec<usize> = Vec::with_capacity(rig.skinned_meshes.len());
     for sm in &rig.skinned_meshes {
         let pos_data: Vec<[f32; 3]> = sm
             .mesh
@@ -352,19 +353,40 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
         }));
 
         let mesh_idx = meshes.len();
-        meshes.push(json!({
+        let mut sm_prim = json!({
+            "attributes": {
+                "POSITION": pos_acc,
+                "NORMAL": nrm_acc,
+                "JOINTS_0": jnt_acc,
+                "WEIGHTS_0": wgt_acc
+            },
+            "indices": idx_acc,
+            "material": mat_idx
+        });
+        let mut sm_mesh_obj = json!({
             "name": sm.name,
-            "primitives": [{
-                "attributes": {
-                    "POSITION": pos_acc,
-                    "NORMAL": nrm_acc,
-                    "JOINTS_0": jnt_acc,
-                    "WEIGHTS_0": wgt_acc
-                },
-                "indices": idx_acc,
-                "material": mat_idx
-            }]
-        }));
+            "primitives": []
+        });
+        if !sm.mesh.morph_targets.is_empty() {
+            let mut targets_json: Vec<Value> = Vec::with_capacity(sm.mesh.morph_targets.len());
+            let mut target_names: Vec<&str> = Vec::with_capacity(sm.mesh.morph_targets.len());
+            for mt in &sm.mesh.morph_targets {
+                let delta_data: Vec<[f32; 3]> = (0..sm.mesh.positions.len())
+                    .map(|vi| {
+                        let d = mt.position_deltas.get(vi).copied().unwrap_or(Vec3::ZERO);
+                        z_up_to_gltf_vec3(d).to_f32_array()
+                    })
+                    .collect();
+                let delta_acc = bin.push_vec3_f32(&delta_data, Some(34962), true);
+                targets_json.push(json!({ "POSITION": delta_acc }));
+                target_names.push(mt.name.as_str());
+            }
+            sm_prim["targets"] = json!(targets_json);
+            sm_mesh_obj["weights"] = json!(vec![0.0f32; sm.mesh.morph_targets.len()]);
+            sm_mesh_obj["extras"] = json!({ "targetNames": target_names });
+        }
+        sm_mesh_obj["primitives"] = json!([sm_prim]);
+        meshes.push(sm_mesh_obj);
 
         // Build column-major glTF Y-up inverseBindMatrices (MAT4)
         let mut ibms: Vec<[f32; 16]> = Vec::with_capacity(sm.inverse_bind_transforms.len());
@@ -400,6 +422,7 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
             "skin": skin_idx
         }));
         root_children.push(sm_node_idx);
+        skinned_node_idxs.push(sm_node_idx);
     }
 
     // Export 3D XPBD cloth garments as double-sided glTF meshes with morph-target vertex animation
@@ -590,7 +613,7 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
     let mut animations: Vec<Value> = Vec::new();
     if let Some(primary_clip) = clip {
         for (clip_idx, c) in primary_clip.all_clips().into_iter().enumerate() {
-            if c.times.is_empty() || c.link_tracks.is_empty() {
+            if c.times.is_empty() || (c.link_tracks.is_empty() && c.morph_tracks.is_empty()) {
                 continue;
             }
             let times_f32: Vec<f32> = c.times.iter().map(|&t| t as f32).collect();
@@ -663,65 +686,103 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
                 }
             }
 
+            // Emit authored sculpted morph-target weight animation channels if present
+            if !c.morph_tracks.is_empty() {
+                for (sm, &sm_node_idx) in rig.skinned_meshes.iter().zip(skinned_node_idxs.iter()) {
+                    if sm.mesh.morph_targets.is_empty() {
+                        continue;
+                    }
+                    let nf = c.times.len();
+                    let nt = sm.mesh.morph_targets.len();
+                    let mut w_vals: Vec<f32> = Vec::with_capacity(nf * nt);
+                    for fi in 0..nf {
+                        for mt in &sm.mesh.morph_targets {
+                            let w = c
+                                .morph_tracks
+                                .iter()
+                                .find(|tr| tr.target_name == mt.name)
+                                .and_then(|tr| tr.weights.get(fi).copied())
+                                .unwrap_or(0.0);
+                            w_vals.push(w);
+                        }
+                    }
+                    let w_acc = bin.push_f32_scalars(&w_vals, false);
+                    let s_w = samplers.len();
+                    samplers.push(json!({
+                        "input": time_acc,
+                        "interpolation": "LINEAR",
+                        "output": w_acc
+                    }));
+                    channels.push(json!({
+                        "sampler": s_w,
+                        "target": { "node": sm_node_idx, "path": "weights" }
+                    }));
+                }
+            }
+
             // Emit glTF 2.0 facial morph targets (`blink`, `jaw_open`, `smile`) if `c.facial` is present
-            if let Some(ref fac) = c.facial {
-                if !fac.blink_weights.is_empty() && !meshes.is_empty() {
-                    // Attach 3 facial morph targets to the first skinned mesh (or head link mesh) once
-                    let target_mesh_and_node = rig
-                        .link_id("head")
-                        .and_then(|hid| {
-                            let ni = *link_node_idx.get(hid.0)?;
-                            let mi = nodes[ni].get("mesh").and_then(|v| v.as_u64())? as usize;
-                            Some((mi, ni))
-                        })
-                        .or_else(|| {
-                            nodes.iter().enumerate().find_map(|(ni, n)| {
-                                n.get("skin")?;
-                                let mi = n.get("mesh").and_then(|v| v.as_u64())? as usize;
+            // Skip fallback facial targets when authored `morph_targets`/`morph_tracks` are already driving weights
+            if c.morph_tracks.is_empty() {
+                if let Some(ref fac) = c.facial {
+                    if !fac.blink_weights.is_empty() && !meshes.is_empty() {
+                        // Attach 3 facial morph targets to the first skinned mesh (or head link mesh) once
+                        let target_mesh_and_node = rig
+                            .link_id("head")
+                            .and_then(|hid| {
+                                let ni = *link_node_idx.get(hid.0)?;
+                                let mi = nodes[ni].get("mesh").and_then(|v| v.as_u64())? as usize;
                                 Some((mi, ni))
                             })
-                        });
-                    if let Some((mi, ni)) = target_mesh_and_node {
-                        if meshes[mi]["primitives"][0].get("targets").is_none() {
-                            let pos_acc_i = meshes[mi]["primitives"][0]["attributes"]["POSITION"]
-                                .as_u64()
-                                .unwrap_or(0) as usize;
-                            let vcount = bin.accessors[pos_acc_i]["count"].as_u64().unwrap_or(0) as usize;
-                            if vcount > 0 {
-                                let d_blink = vec![[0.0_f32, -0.004, 0.0]; vcount];
-                                let d_jaw = vec![[0.0_f32, -0.012, 0.004]; vcount];
-                                let d_smile = vec![[0.006_f32, 0.004, 0.002]; vcount];
-                                let a0 = bin.push_vec3_f32(&d_blink, Some(34962), true);
-                                let a1 = bin.push_vec3_f32(&d_jaw, Some(34962), true);
-                                let a2 = bin.push_vec3_f32(&d_smile, Some(34962), true);
-                                meshes[mi]["primitives"][0]["targets"] = json!([
-                                    { "POSITION": a0 },
-                                    { "POSITION": a1 },
-                                    { "POSITION": a2 }
-                                ]);
-                                meshes[mi]["weights"] = json!([0.0, 0.0, 0.0]);
-                                meshes[mi]["extras"] = json!({ "targetNames": ["blink", "jaw_open", "smile"] });
+                            .or_else(|| {
+                                nodes.iter().enumerate().find_map(|(ni, n)| {
+                                    n.get("skin")?;
+                                    let mi = n.get("mesh").and_then(|v| v.as_u64())? as usize;
+                                    Some((mi, ni))
+                                })
+                            });
+                        if let Some((mi, ni)) = target_mesh_and_node {
+                            let already_authored = meshes[mi]["primitives"][0].get("targets").is_some();
+                            if !already_authored {
+                                let pos_acc_i = meshes[mi]["primitives"][0]["attributes"]["POSITION"]
+                                    .as_u64()
+                                    .unwrap_or(0) as usize;
+                                let vcount = bin.accessors[pos_acc_i]["count"].as_u64().unwrap_or(0) as usize;
+                                if vcount > 0 {
+                                    let d_blink = vec![[0.0_f32, -0.004, 0.0]; vcount];
+                                    let d_jaw = vec![[0.0_f32, -0.012, 0.004]; vcount];
+                                    let d_smile = vec![[0.006_f32, 0.004, 0.002]; vcount];
+                                    let a0 = bin.push_vec3_f32(&d_blink, Some(34962), true);
+                                    let a1 = bin.push_vec3_f32(&d_jaw, Some(34962), true);
+                                    let a2 = bin.push_vec3_f32(&d_smile, Some(34962), true);
+                                    meshes[mi]["primitives"][0]["targets"] = json!([
+                                        { "POSITION": a0 },
+                                        { "POSITION": a1 },
+                                        { "POSITION": a2 }
+                                    ]);
+                                    meshes[mi]["weights"] = json!([0.0, 0.0, 0.0]);
+                                    meshes[mi]["extras"] = json!({ "targetNames": ["blink", "jaw_open", "smile"] });
+                                }
+                                if meshes[mi]["primitives"][0].get("targets").is_some() {
+                                    let nf = c.times.len();
+                                    let mut w_flat = Vec::with_capacity(nf * 3);
+                                    for fi in 0..nf {
+                                        w_flat.push(*fac.blink_weights.get(fi).unwrap_or(&0.0));
+                                        w_flat.push(*fac.jaw_open.get(fi).unwrap_or(&0.0));
+                                        w_flat.push(*fac.mouth_smile.get(fi).unwrap_or(&0.0));
+                                    }
+                                    let w_acc = bin.push_f32_scalars(&w_flat, false);
+                                    let s_w = samplers.len();
+                                    samplers.push(json!({
+                                        "input": time_acc,
+                                        "interpolation": "LINEAR",
+                                        "output": w_acc
+                                    }));
+                                    channels.push(json!({
+                                        "sampler": s_w,
+                                        "target": { "node": ni, "path": "weights" }
+                                    }));
+                                }
                             }
-                        }
-                        if meshes[mi]["primitives"][0].get("targets").is_some() {
-                            let nf = c.times.len();
-                            let mut w_flat = Vec::with_capacity(nf * 3);
-                            for fi in 0..nf {
-                                w_flat.push(*fac.blink_weights.get(fi).unwrap_or(&0.0));
-                                w_flat.push(*fac.jaw_open.get(fi).unwrap_or(&0.0));
-                                w_flat.push(*fac.mouth_smile.get(fi).unwrap_or(&0.0));
-                            }
-                            let w_acc = bin.push_f32_scalars(&w_flat, false);
-                            let s_w = samplers.len();
-                            samplers.push(json!({
-                                "input": time_acc,
-                                "interpolation": "LINEAR",
-                                "output": w_acc
-                            }));
-                            channels.push(json!({
-                                "sampler": s_w,
-                                "target": { "node": ni, "path": "weights" }
-                            }));
                         }
                     }
                 }
@@ -811,5 +872,70 @@ impl ExporterAddon for GlbExporter {
             bytes,
             mime: "model/gltf-binary".into(),
         }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skinned_morph_targets_and_weight_animation_export() {
+        let mut rig = RigGraph::new("morph_hero");
+        let root = rig.add_bone_world("head", None, Vec3::ZERO, Vec3::new(0.0, 0.0, 0.4), None);
+        let mut head_box = bonedry_core::TriMesh::make_box("body", 0.3, 0.3, 0.4);
+        head_box.add_morph_stroke(
+            "blink",
+            Vec3::new(0.1, 0.03, 0.1),
+            0.15,
+            Vec3::new(0.0, 0.0, -0.02),
+            true,
+        );
+        head_box.add_morph_stroke(
+            "happy",
+            Vec3::new(0.1, 0.04, 0.0),
+            0.15,
+            Vec3::new(-0.01, 0.01, 0.02),
+            true,
+        );
+        let nv = head_box.positions.len();
+        rig.skinned_meshes.push(bonedry_core::SkinnedMesh {
+            name: "head_skin".into(),
+            mesh: std::sync::Arc::new(head_box),
+            rest_world: bonedry_core::Transform::IDENTITY,
+            joint_links: vec![root],
+            inverse_bind_transforms: vec![bonedry_core::Transform::IDENTITY],
+            joints: vec![[0, 0, 0, 0]; nv],
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; nv],
+            cor_centers: None,
+            deform_mode: bonedry_core::DeformMode::Lbs,
+        });
+
+        let mut clip = Clip::new("emote", 0.5, 10.0, false);
+        clip.link_tracks = rig
+            .links
+            .iter()
+            .map(|l| bonedry_core::LinkTrack {
+                link_id: l.id,
+                link_name: l.name.clone(),
+                positions: vec![l.rest_world.pos; clip.num_frames()],
+                rotations: vec![l.rest_world.rot; clip.num_frames()],
+                scales: vec![l.rest_world.scale; clip.num_frames()],
+            })
+            .collect();
+        clip.morph_tracks.push(bonedry_core::MorphTrack {
+            target_name: "blink".into(),
+            weights: vec![0.0, 0.5, 1.0, 0.5, 0.0, 0.0],
+        });
+
+        let glb = export_glb_bytes(&rig, Some(&clip)).expect("export morph glb");
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let j: Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+        let mesh = &j["meshes"][0];
+        assert_eq!(mesh["weights"], json!([0.0, 0.0]));
+        assert_eq!(mesh["extras"]["targetNames"], json!(["blink", "happy"]));
+        assert_eq!(mesh["primitives"][0]["targets"].as_array().unwrap().len(), 2);
+        let chs = j["animations"][0]["channels"].as_array().unwrap();
+        assert!(chs.iter().any(|c| c["target"]["path"] == "weights"));
     }
 }
