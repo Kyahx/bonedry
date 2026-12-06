@@ -1,4 +1,4 @@
-use crate::coords::{z_up_to_gltf_quat, z_up_to_gltf_vec3};
+use crate::coords::{z_up_to_gltf_quat, z_up_to_gltf_transform, z_up_to_gltf_vec3};
 use bonedry_core::{
     Clip, ExportArtifact, ExportContext, ExporterAddon, MaterialPbr, Quat, RigGraph, TriMesh,
     Vec3,
@@ -363,14 +363,47 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
     }));
 
     let mut link_node_idx: Vec<usize> = Vec::with_capacity(rig.links.len());
+    // Build spanning-tree parent map (ignoring closed-loop joints) so joints export as true nested glTF hierarchy
+    let mut parent_of: Vec<Option<usize>> = vec![None; rig.links.len()];
+    for j in &rig.joints {
+        if j.is_loop_closure || j.parent == j.child {
+            continue;
+        }
+        if j.child.0 < rig.links.len()
+            && j.parent.0 < rig.links.len()
+            && parent_of[j.child.0].is_none()
+        {
+            let mut cur = Some(j.parent.0);
+            let mut creates_cycle = false;
+            while let Some(p) = cur {
+                if p == j.child.0 {
+                    creates_cycle = true;
+                    break;
+                }
+                cur = parent_of[p];
+            }
+            if !creates_cycle {
+                parent_of[j.child.0] = Some(j.parent.0);
+            }
+        }
+    }
 
-    for link in &rig.links {
-        let pos_y = z_up_to_gltf_vec3(link.rest_world.pos).to_f32_array();
-        let rot_y = z_up_to_gltf_quat(link.rest_world.rot).to_xyzw_f32();
+    let mut link_children: Vec<Vec<usize>> = vec![Vec::new(); rig.links.len()];
+
+    for (li, link) in rig.links.iter().enumerate() {
+        let local_rest = match parent_of[li] {
+            Some(pi) => rig.links[pi]
+                .rest_world
+                .inverse_rigid()
+                .compose(&link.rest_world),
+            None => link.rest_world,
+        };
+        let pos_y = z_up_to_gltf_vec3(local_rest.pos).to_f32_array();
+        let rot_y = z_up_to_gltf_quat(local_rest.rot).to_xyzw_f32();
         let scl_y = [
-            link.rest_world.scale.x as f32,
-            link.rest_world.scale.z as f32,
-            link.rest_world.scale.y as f32,
+            local_rest.scale.x as f32,
+            local_rest.scale.z as f32,
+            local_rest.scale.y as f32,
         ];
 
         let mut node = json!({
@@ -389,7 +422,11 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
 
         let ni = nodes.len();
         nodes.push(node);
-        root_children.push(ni);
+        if let Some(pi) = parent_of[li] {
+            link_children[pi].push(ni);
+        } else {
+            root_children.push(ni);
+        }
         link_node_idx.push(ni);
 
         // Preserve Hullyeah / UE `UCX_<link>_<idx>` convex collision hulls as rigid child nodes
@@ -430,6 +467,20 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
                 ucx_children.push(h_node_idx);
             }
             nodes[ni]["children"] = json!(ucx_children);
+        }
+    }
+
+    for (li, ch) in link_children.iter().enumerate() {
+        if ch.is_empty() {
+            continue;
+        }
+        let ni = link_node_idx[li];
+        if let Some(arr) = nodes[ni].get_mut("children").and_then(|v| v.as_array_mut()) {
+            for &c in ch {
+                arr.push(json!(c));
+            }
+        } else {
+            nodes[ni]["children"] = json!(ch);
         }
     }
 
@@ -668,28 +719,44 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
             let mut samplers: Vec<Value> = Vec::new();
             let mut channels: Vec<Value> = Vec::new();
 
+            let track_by_link: std::collections::HashMap<usize, &bonedry_core::LinkTrack> =
+                c.link_tracks.iter().map(|t| (t.link_id.0, t)).collect();
             for tr in &c.link_tracks {
-                let Some(&node_i) = link_node_idx.get(tr.link_id.0) else {
+                let li = tr.link_id.0;
+                let Some(&node_i) = link_node_idx.get(li) else {
                     continue;
                 };
-                let t_vals: Vec<[f32; 3]> = tr
-                    .positions
-                    .iter()
-                    .map(|&p| z_up_to_gltf_vec3(p).to_f32_array())
-                    .collect();
+                let nf = c.times.len().min(tr.positions.len()).min(tr.rotations.len());
+                let mut t_vals: Vec<[f32; 3]> = Vec::with_capacity(nf);
+                let mut r_vals: Vec<[f32; 4]> = Vec::with_capacity(nf);
                 let mut prev_q: Option<Quat> = None;
-                let r_vals: Vec<[f32; 4]> = tr
-                    .rotations
-                    .iter()
-                    .map(|&q| {
-                        let mut qy = z_up_to_gltf_quat(q).normalize();
-                        if let Some(pq) = prev_q {
-                            qy = qy.align_hemisphere(pq);
+                for fi in 0..nf {
+                    let child_w =
+                        bonedry_core::Transform::from_pos_rot(tr.positions[fi], tr.rotations[fi]);
+                    let local_z = match parent_of.get(li).copied().flatten() {
+                        Some(pi) => {
+                            let parent_w = track_by_link
+                                .get(&pi)
+                                .and_then(|pt| {
+                                    Some(bonedry_core::Transform::from_pos_rot(
+                                        *pt.positions.get(fi)?,
+                                        *pt.rotations.get(fi)?,
+                                    ))
+                                })
+                                .unwrap_or_else(|| rig.links[pi].rest_world);
+                            parent_w.inverse_rigid().compose(&child_w)
                         }
-                        prev_q = Some(qy);
-                        qy.to_xyzw_f32()
-                    })
-                    .collect();
+                        None => child_w,
+                    };
+                    let local_y = z_up_to_gltf_transform(&local_z);
+                    let mut qy = local_y.rot.normalize();
+                    if let Some(pq) = prev_q {
+                        qy = qy.align_hemisphere(pq);
+                    }
+                    prev_q = Some(qy);
+                    t_vals.push(local_y.pos.to_f32_array());
+                    r_vals.push(qy.to_xyzw_f32());
+                }
 
                 let t_acc = bin.push_vec3_f32(&t_vals, None, false);
                 let r_acc = bin.push_vec4_f32(&r_vals, None);

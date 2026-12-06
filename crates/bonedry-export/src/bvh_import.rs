@@ -496,6 +496,7 @@ pub fn import_bvh_str(
                     swing_limit: None,
                     twist_limit: None,
                 },
+                euler_limits_rad: None,
                 anchor_parent,
                 anchor_child: Vec3::ZERO,
                 axis_parent: Vec3::Z,
