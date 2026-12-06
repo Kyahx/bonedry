@@ -308,3 +308,36 @@ walk = animate(hero, fps=30, loop=true, name="walk")
     assert!(out.links >= 14);
     assert!(out.clip_frames.unwrap_or(0) >= 20);
 }
+
+#[test]
+fn dsl_mirror_bones_nocollide_limits_attach_and_clip_bake_twist_bones() {
+    let script = r#"
+units("m")
+prop_asm = assembly() | part_box("prop", size=(0.04, 0.04, 0.04), at=(0.08, 0.62, 0.92))
+rig = skeleton("hand_demo")
+  | bone("hips", head=(0, 0, 0.9), tail=(0, 0, 1.1))
+  | bone("upperChest", parent="hips", head=(0, 0, 1.1), tail=(0, 0, 1.4))
+  | bone("leftShoulder", parent="upperChest", head=(0, 0.08, 1.4), tail=(0, 0.20, 1.4))
+  | bone("leftUpperArm", parent="leftShoulder", head=(0, 0.20, 1.4), tail=(0, 0.42, 1.25))
+  | bone("leftLowerArm", parent="leftUpperArm", head=(0, 0.42, 1.25), tail=(0.05, 0.56, 1.0))
+  | bone("leftHand", parent="leftLowerArm", head=(0.05, 0.56, 1.0), tail=(0.08, 0.62, 0.92))
+  | bone("leftIndexProximal", parent="leftHand", head=(0.09, 0.63, 0.88), tail=(0.11, 0.65, 0.84))
+  | limits("leftUpperArm", cone=95, twist=(-80, 80))
+  | limits("leftLowerArm", twist=(-85, 85))
+  | nocollide("leftHand")
+  | mirror_bones(from="left", to="right")
+  | attach_mesh(bone="leftHand", mesh="prop_asm", world=true)
+
+clip = rig | animate(name="twist_wave", duration=1.0, fps=10, loop=true)
+  | actuate("j_leftLowerArm", from=-15, to=15, ease="smoothstep")
+  | bake_twist_bones(limb="leftLowerArm", count=2)
+  | bake_twist_bones(limb="rightLowerArm", count=2)
+  | lint(swept_collision=false, foot_slide=false, skin_collapse=false, loop_closure=true)
+"#;
+    let mut engine = BoneDryEngine::new();
+    let out = engine
+        .eval_script(script, false, &[], None)
+        .expect("mirror/limits/attach/twist DSL failed");
+    // 2 midline + 5 left + 5 right + 4 baked twist bones = 16 links
+    assert_eq!(out.links, 16, "links={}", out.links);
+}
