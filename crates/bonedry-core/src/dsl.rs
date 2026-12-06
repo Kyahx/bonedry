@@ -1,3 +1,4 @@
+use crate::d2::Vec2;
 use crate::math::Vec3;
 
 /// ~950-token BoneDry-Pipe language reference (printed by `bonedry spec`).
@@ -61,6 +62,42 @@ Motion & Lint (pipe from `rig` into `animate(...)`):
 Export (single-turn fused):
   export(rig, clip, out=["strip_8f.png", "sheet.telemetry.png", "out.glb", "out.mjcf", "out.urdf",
                          "out.puffer.py", "out.usda", "out.ue.glb", "out.ue.usda", "out.godot.glb", "out.unity.glb"])
+
+2D Mode (Y-up meters or `units("px", ppu=100)`, CCW degrees; polymorphic operators auto-dispatch on 2D pipelines):
+  load_svg("art.svg", ppu=100)              // pure-Rust SVG vector importer
+  assembly_2d()
+    | part_rect("name", size=(w,h), at=(x,y), angle=deg, z_order=0, static=false, restitution=0.2, friction=0.5, color=(r,g,b))
+    | part_circle("name", r=R, at=(x,y), ...) | part_capsule("name", r=R, len=L, vertical=false, ...)
+    | part_gear_2d("name", teeth=Z, module=M, ...) | part_poly("name", pts=[(x,y),...], refine=0.05, ...)
+    | part_edge("floor", pts=[(x,y),...], closed=false)
+  rig_2d(root="name", name="rig", density=100, gravity=(0,-9.81), ground_y=0.0, ppu=100)
+  skeleton_2d(name="rig") | bone("name", parent="p", head=(x,y), tail=(x,y), z_order=0, tag="leg_L")
+  biped_2d(name="hero", style="side"|"front") | quadruped_2d(name="dog") | ragdoll_2d(name="doll") | car_2d(name="buggy") | plant_2d(name="fern")
+  bind_skin_2d(mesh="part", method="geodesic"|"harmonic", res=64, stiffness=0.5, mode="cor"|"dqs"|"lbs")
+  joint("j", parent="a", child="b", type="revolute"|"prismatic"|"distance"|"spring"|"wheel"|"weld"|"fixed", at=(x,y), axis=(ax,ay), range=(lo,hi), stiffness=K, damping=D)
+  loop_pin("name", a="l1", b="l2", at=(x,y)) | gear_couple("g", master="j1", slave="j2", ratio=-2.0) | piston("p", ...)
+  ik_constraint("name", bones=["b1","b2"], target=(x,y), bend=1|-1, soft=0.04, stretch=false, max_stretch=1.3)
+  path_constraint("name", bones=[...], pts=[(x,y),...], closed=false) | aim_constraint("name", bone="b", target="t", mix=1.0)
+  Motion 2D: animate(...) | simulate_2d(substeps=8) | actuate(...) | ik_track("link", tip=(x,y), path=[(x,y),...], bend=1, soft=0.04, stretch=false, solver="2bone"|"fabrik"|"sdls")
+    | walk_cycle(...) | jump_cycle(...) | wind_sway(...) | secondary_chain(...) | squash_stretch(bones=[...], amount=0.15)
+    | keyframe(time=0.5, link="b", at=(x,y), angle=deg, scale=(sx,sy), shear=(shx,shy)) | draw_order(time=0.5, order=[...])
+    | policy_rollout("pol2d.bdpol.json", ...) | policy_blend("pol2d.bdpol.json", ...) | smooth(...) | avoid_collisions(...) | lint(swept_collision=true, skin_fold=true, foot_slide=true)
+  2D<->3D Bridge: extrude_3d(depth=0.05) | project_2d(plane="xz"|"xy")
+  Cloth (3D & 2D): cloth_cape(...) | cloth_skirt(...) | cloth_panel(...) | cloth_hair(...) | cloth_sim(wind=..., gust=..., substeps=8)
+  Gamedev (3D & 2D): socket("name", parent="bone", at=...) | equip("sword"|"greatsword"|"axe"|"staff"|"shield"|"rifle"|"<custom_part>", socket="weapon_R")
+    | look_at(target=..., weight=1.0) | two_hand_grip(arm="left") | foot_lock(thresh=0.05) | polish_motion(passes=4)
+    | idle_breathe(amp=1.0) | run_cycle(speed=3.2, stride=1.25) | swing_attack(arm="right"|"left", damage=25, radius=0.22) | hit_react(dir=..., strength=1.0)
+    | ragdoll_death(at=0.15, duration=0.85, impulse=...) | pair_scene(clip_a, clip_b, offset_a=..., offset_b=..., sync_hitbox=true)
+    | blink_cycle(interval=2.6, duration=0.18) | lip_sync("Hold the line!", at=0.05, cps=12)
+    | jump_arc(height=0.65, forward=0.6) | dodge_roll(dir=..., distance=1.35) | crouch_walk(...) | strafe_pack(eight_way=false)
+    | quadruped_rig("wolf") | quadruped_gait("trot"|"gallop", speed=4.2) | scale_rig(0.65)
+    | mirror_clip(name=...) | additive_layer(overlay, mask=[...], weight=1.0) | root_motion("extract"|"in_place")
+    | load_anim("mocap.glb") | retarget(src_clip, foot_lock=true) | state_machine(entry="idle", transitions=[("idle","run",0.15,"speed>0.5")])
+    | event("name", at=0.2, value=...) | hitbox("name", bone="forearm_R", from=0.18, to=0.35, radius=0.22, damage=25, kind="hitbox"|"hurtbox"|"iframe")
+    | swap_slot("slot_head", at=0.2, attachment="blink") | pack_clips([idle, walk, run, attack])
+  Props & Ropes: rope_3d("r", from=..., to=..., segments=8, pin_end=false) | prop_chest("c") | prop_door("d")
+    | rope_2d("r", from=..., to=..., segments=8, pin_end=false) | prop_chest_2d("c") | prop_sign("s")
+  Exports: .png, .glb, .godot.glb, .godot.tscn, .unity.glb, .ue.glb, .usda, .mjcf, .urdf, .svg, .anim.svg, .spine.json, .godot2d.tscn, .unity2d.json, .bd2d.json
 "#;
 
 /// GBNF grammar for constrained LLM decoding (`bonedry spec --gbnf`).
@@ -145,6 +182,13 @@ impl Value {
         match self {
             Value::Str(s) | Value::Ident(s) => Ok(s.as_str()),
             _ => Err(format!("expected string/ident, got {self:?}")),
+        }
+    }
+
+    pub fn as_vec2(&self) -> Result<Vec2, String> {
+        match self {
+            Value::Tuple(v) if v.len() == 2 => Ok(Vec2::new(v[0].as_f64()?, v[1].as_f64()?)),
+            _ => Err(format!("expected 2-tuple (x,y), got {self:?}")),
         }
     }
 

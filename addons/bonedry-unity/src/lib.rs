@@ -1,7 +1,8 @@
 use bonedry_bind::{bake_twist_bones, TwistBakeSpec};
 use bonedry_core::{
-    AddonManifest, BoneDryAddon, Clip, ExportArtifact, ExportContext, ExporterAddon, LintIssue,
-    LintReport, LintSeverity, RigGraph, RigProfileAddon, TriMesh, Vec3,
+    AddonManifest, BoneDryAddon, Clip, Clip2D, ExportArtifact, ExportContext, ExportContext2D,
+    ExporterAddon, JointKind2D, LintIssue, LintReport, LintSeverity, Rig2D, RigGraph,
+    RigProfileAddon, StateMachineSpec, TriMesh, Vec3,
 };
 use bonedry_export::export_glb_bytes;
 use serde::{Deserialize, Serialize};
@@ -35,6 +36,8 @@ pub struct UnityAvatarDescriptor {
     pub baked_twist_bones: Vec<String>,
     pub human_body_bones: BTreeMap<String, String>,
     pub root_motion: UnityRootMotionMeta,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub animator_state_machine: Option<StateMachineSpec>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -92,6 +95,7 @@ pub fn build_unity_avatar_descriptor(
             clip_duration_s: clip.map(|c| c.duration).unwrap_or(0.0),
             bake_root_transform_y: true,
         },
+        animator_state_machine: clip.and_then(|c| c.state_machine.clone()),
     }
 }
 
@@ -182,8 +186,121 @@ impl ExporterAddon for UnityGlbExporter {
     }
 }
 
-/// First-party Forma-style Unity addon: `.unity.glb` (auto twist bones) + `.unity_avatar.json`
-/// (`HumanBodyBones` mapping & root-motion metadata) + LH Y-up mesh conversion helpers.
+/// Unity 2D Animation Package / SpriteSkin + HingeJoint2D descriptor exporter (`.unity2d.json`).
+pub struct Unity2DExporter;
+
+impl ExporterAddon for Unity2DExporter {
+    fn id(&self) -> &str { "unity.2d.json" }
+    fn extensions(&self) -> &[&str] { &[] }
+    fn export(&self, _ctx: &ExportContext<'_>) -> Result<Vec<ExportArtifact>, String> {
+        Err("Unity 2D (.unity2d.json) targets 2D rigs".into())
+    }
+    fn extensions_2d(&self) -> &[&str] { &[".unity2d.json"] }
+    fn export_2d(&self, ctx: &ExportContext2D<'_>) -> Result<Vec<ExportArtifact>, String> {
+        let bytes = emit_unity_2d_json(ctx.rig, ctx.clip)?;
+        Ok(vec![ExportArtifact {
+            path: ctx.requested_path.clone(),
+            bytes,
+            mime: "application/json".into(),
+        }])
+    }
+}
+
+pub fn emit_unity_2d_json(rig: &Rig2D, clip: Option<&Clip2D>) -> Result<Vec<u8>, String> {
+    let bones: Vec<_> = rig
+        .links
+        .iter()
+        .map(|l| {
+            serde_json::json!({
+                "id": l.id.0,
+                "name": l.name,
+                "position": [l.rest_world.pos.x, l.rest_world.pos.y],
+                "rotationDeg": l.rest_world.rot.angle().to_degrees(),
+                "length": l.bone_length.unwrap_or(0.1),
+                "sortingOrder": l.z_order,
+                "mass": l.inertial.mass,
+                "inertia": l.inertial.inertia_z,
+                "isStatic": l.is_static,
+            })
+        })
+        .collect();
+
+    let hinge_joints_2d: Vec<_> = rig
+        .joints
+        .iter()
+        .map(|j| {
+            let (jtype, limits_deg) = match j.kind {
+                JointKind2D::Revolute { range } => (
+                    "HingeJoint2D",
+                    range.map(|(lo, hi)| [lo.to_degrees(), hi.to_degrees()]),
+                ),
+                JointKind2D::Prismatic { range, .. } => ("SliderJoint2D", range.map(|(a, b)| [a, b])),
+                JointKind2D::Distance { min, max, .. } => ("DistanceJoint2D", Some([min, max])),
+                JointKind2D::Spring { rest_len, .. } => ("SpringJoint2D", Some([rest_len, rest_len])),
+                JointKind2D::Wheel { .. } => ("WheelJoint2D", None),
+                JointKind2D::Fixed | JointKind2D::Weld { .. } => ("FixedJoint2D", None),
+            };
+            serde_json::json!({
+                "name": j.name,
+                "component": jtype,
+                "connectedBody": rig.links[j.parent.0].name,
+                "body": rig.links[j.child.0].name,
+                "anchor": [j.anchor_child.x, j.anchor_child.y],
+                "connectedAnchor": [j.anchor_parent.x, j.anchor_parent.y],
+                "limits": limits_deg,
+            })
+        })
+        .collect();
+
+    let sprite_skins: Vec<_> = rig
+        .skinned_meshes
+        .iter()
+        .map(|sm| {
+            serde_json::json!({
+                "name": sm.name,
+                "sortingOrder": sm.z_order,
+                "boneNames": sm.joint_links.iter().map(|id| rig.links[id.0].name.as_str()).collect::<Vec<_>>(),
+                "vertices": sm.mesh.positions.iter().map(|p| [p.x, p.y]).collect::<Vec<_>>(),
+                "indices": sm.mesh.indices,
+                "boneIndices": sm.joints,
+                "boneWeights": sm.weights,
+            })
+        })
+        .collect();
+
+    let sockets: Vec<_> = rig
+        .sockets
+        .iter()
+        .map(|s| {
+            serde_json::json!({
+                "name": s.name,
+                "parent": rig.links.get(s.parent.0).map(|l| l.name.as_str()).unwrap_or(""),
+                "localOffset": [s.local_offset.x, s.local_offset.y],
+                "localAngleDeg": s.local_angle.to_degrees(),
+            })
+        })
+        .collect();
+    let clips: Vec<_> = clip.map(|c| c.all_clips()).unwrap_or_default();
+
+    let doc = serde_json::json!({
+        "engine": "Unity2D",
+        "package": "com.unity.2d.animation",
+        "coords": "rh-yup-meters-ccw-deg",
+        "pixelsPerUnit": rig.ppu,
+        "rig": rig.name,
+        "bones": bones,
+        "sockets": sockets,
+        "joints2D": hinge_joints_2d,
+        "spriteSkins": sprite_skins,
+        "ikSolvers2D": rig.ik_constraints,
+        "clip": clip,
+        "clips": clips,
+        "stateMachine": clip.and_then(|c| c.state_machine.as_ref()),
+    });
+    serde_json::to_vec_pretty(&doc).map_err(|e| format!("failed to serialize .unity2d.json: {e}"))
+}
+
+/// First-party Forma-style Unity addon: 3D `.unity.glb` + `.unity_avatar.json` and 2D `.unity2d.json`.
 pub struct UnityAddon;
 
 impl BoneDryAddon for UnityAddon {
@@ -191,14 +308,14 @@ impl BoneDryAddon for UnityAddon {
         AddonManifest {
             id: "bonedry-unity".into(),
             version: env!("CARGO_PKG_VERSION").into(),
-            description: "Unity (.unity.glb + .unity_avatar.json HumanBodyBones & root-motion metadata, LH Y-up)".into(),
-            extensions: vec![".unity.glb".into()],
-            profiles: vec!["unity.avatar".into()],
+            description: "Unity 3D (.unity.glb + .unity_avatar.json) and 2D SpriteSkin/HingeJoint2D (.unity2d.json)".into(),
+            extensions: vec![".unity.glb".into(), ".unity2d.json".into()],
+            profiles: vec!["unity.avatar".into(), "unity.2d".into()],
         }
     }
 
     fn exporters(&self) -> Vec<Box<dyn ExporterAddon>> {
-        vec![Box::new(UnityGlbExporter)]
+        vec![Box::new(UnityGlbExporter), Box::new(Unity2DExporter)]
     }
 
     fn rig_profiles(&self) -> Vec<Box<dyn RigProfileAddon>> {
