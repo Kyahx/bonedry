@@ -308,3 +308,32 @@ walk = animate(hero, fps=30, loop=true, name="walk")
     assert!(out.links >= 14);
     assert!(out.clip_frames.unwrap_or(0) >= 20);
 }
+
+#[test]
+fn dsl_morph_stroke_and_morph_key_evaluation() {
+    let script = r#"
+units("m")
+hero = biped_rig("morph_hero", res=24, stiffness=0.5, cor=true, mode="cor")
+  | morph(name="blink", at=(0.08, 0.03, 1.56), radius=0.08, delta=(0.0, 0.0, -0.02), mirror_y=true)
+  | morph(name="smile", at=(0.08, 0.04, 1.48), radius=0.08, delta=(-0.01, 0.01, 0.02), mirror_y=true)
+emote = animate(hero, duration=0.5, fps=10, loop=false, name="emote")
+  | morph_key(t=0.0, target="blink", weight=0.0)
+  | morph_key(t=0.2, target="blink", weight=1.0)
+  | morph_key(t=0.4, target="blink", weight=0.0)
+  | morph_key(t=0.25, target="smile", weight=0.8)
+"#;
+    let mut engine = BoneDryEngine::new();
+    let out = engine.eval_script(script, false, &[], None).expect("morph DSL eval failed");
+    assert_eq!(out.clip_frames, Some(6));
+    let state = &engine.store.current;
+    let rig = state.rig.as_ref().expect("rig");
+    assert_eq!(rig.skinned_meshes[0].mesh.morph_targets.len(), 2);
+    let clip = state.clips.get("emote").expect("emote clip");
+    assert_eq!(clip.morph_tracks.len(), 2);
+    let blink = clip
+        .morph_tracks
+        .iter()
+        .find(|t| t.target_name == "blink")
+        .expect("blink track");
+    assert!((blink.weights[2] - 1.0).abs() < 1e-4);
+}

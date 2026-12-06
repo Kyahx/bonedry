@@ -1,6 +1,6 @@
 use crate::png::encode_rgb_png;
 use crate::raster::{Camera, Framebuffer};
-use bonedry_bind::deform_skinned_mesh;
+use bonedry_bind::deform_skinned_mesh_with_morphs;
 use bonedry_core::{Clip, LinkId, LintReport, RigGraph, Transform, TriMesh, Vec3};
 use std::collections::HashSet;
 
@@ -200,7 +200,11 @@ pub fn render_contact_sheet_png(
         }
         // Rasterize deformed organic skinned meshes (CoR / DQS / LBS)
         for (si, sm) in rig.skinned_meshes.iter().enumerate() {
-            let deformed_pos = deform_skinned_mesh(sm, &poses);
+            // Apply active sculpted morph target weights before skinning deformation
+            let mw = clip
+                .map(|c| c.sample_morph_weights(&sm.mesh, t))
+                .unwrap_or_default();
+            let deformed_pos = deform_skinned_mesh_with_morphs(sm, &poses, &mw);
             let mut deformed_mesh = TriMesh::new(sm.name.clone(), deformed_pos, sm.mesh.indices.clone());
             deformed_mesh.material = sm.mesh.material.clone();
             fb.draw_mesh(

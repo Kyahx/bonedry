@@ -368,6 +368,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = input
@@ -422,6 +423,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -451,6 +453,7 @@ impl BoneDryEngine {
                     fps,
                     looped: c.looped,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(c),
                     lint_cfg: lc,
                 })
@@ -484,6 +487,7 @@ impl BoneDryEngine {
                     fps,
                     looped: c.looped,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(c),
                     lint_cfg: lc,
                 })
@@ -522,6 +526,7 @@ impl BoneDryEngine {
                     fps,
                     looped: c.looped,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(c),
                     lint_cfg: lc,
                 })
@@ -555,6 +560,7 @@ impl BoneDryEngine {
                     fps,
                     looped: c.looped,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(c),
                     lint_cfg: lc,
                 })
@@ -597,6 +603,7 @@ impl BoneDryEngine {
                     fps: mirrored.fps,
                     looped: mirrored.looped,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(mirrored),
                     lint_cfg: lc,
                 })
@@ -683,6 +690,7 @@ impl BoneDryEngine {
                     fps: layered.fps,
                     looped: layered.looped,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(layered),
                     lint_cfg: lc,
                 })
@@ -697,6 +705,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -722,6 +731,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -736,6 +746,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -767,6 +778,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -781,6 +793,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -851,6 +864,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -901,6 +915,7 @@ impl BoneDryEngine {
                     fps: pfps,
                     looped: ploop,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(primary),
                     lint_cfg: lc,
                 })
@@ -915,6 +930,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -939,6 +955,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -953,6 +970,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -976,6 +994,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -1011,6 +1030,7 @@ impl BoneDryEngine {
                     fps,
                     looped: c.looped,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(c),
                     lint_cfg: lc,
                 })
@@ -1045,6 +1065,7 @@ impl BoneDryEngine {
                     fps,
                     looped: c.looped,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(c),
                     lint_cfg: lc,
                 })
@@ -1078,6 +1099,7 @@ impl BoneDryEngine {
                     fps,
                     looped: c.looped,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(c),
                     lint_cfg: lc,
                 })
@@ -1118,6 +1140,7 @@ impl BoneDryEngine {
                     fps,
                     looped: ploop,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(c),
                     lint_cfg: lc,
                 })
@@ -1151,6 +1174,7 @@ impl BoneDryEngine {
                     fps,
                     looped: c.looped,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(c),
                     lint_cfg: lc,
                 })
@@ -1165,6 +1189,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -1237,6 +1262,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -1286,6 +1312,7 @@ impl BoneDryEngine {
                     fps: retargeted.fps,
                     looped: retargeted.looped,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(retargeted),
                     lint_cfg: LintConfig::default(),
                 })
@@ -1300,6 +1327,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -1321,6 +1349,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -1335,6 +1364,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -1355,6 +1385,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -1398,6 +1429,7 @@ impl BoneDryEngine {
                     fps,
                     looped: false,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(rd),
                     lint_cfg: lc,
                 })
@@ -1455,6 +1487,7 @@ impl BoneDryEngine {
                     fps: clip.fps,
                     looped: false,
                     actuates: Vec::new(),
+                    morph_keys: Vec::new(),
                     clip: Some(clip),
                     lint_cfg: LintConfig::default(),
                 })
@@ -1469,6 +1502,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -1497,6 +1531,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -1511,6 +1546,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -1538,6 +1574,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -1552,6 +1589,7 @@ impl BoneDryEngine {
                     fps,
                     mut looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -1585,6 +1623,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -1599,6 +1638,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -1623,6 +1663,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -1637,6 +1678,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -1669,6 +1711,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -1683,6 +1726,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -1713,6 +1757,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -1727,6 +1772,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -1778,6 +1824,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })
@@ -1881,6 +1928,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -1910,6 +1958,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    morph_keys,
                     clip,
                     lint_cfg: lc,
                 })

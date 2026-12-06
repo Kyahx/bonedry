@@ -1131,6 +1131,7 @@ pub(crate) fn eval_call_2d(
                         fps,
                         looped,
                         actuates: Vec::new(),
+                        morph_keys: Vec::new(),
                         clip: clip3,
                         lint_cfg: lc,
                     })
