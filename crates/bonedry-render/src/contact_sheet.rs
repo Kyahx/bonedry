@@ -15,6 +15,10 @@ pub struct ContactSheetConfig {
     pub draw_chrome: bool,
     pub draw_bones: bool,
     pub draw_ground_grid: bool,
+    /// Optional link name to zoom each tile onto (`--focus <bone>` / `BONEDRY_RENDER_FOCUS`).
+    pub focus_link: Option<String>,
+    /// Optional framing radius in meters when `focus_link` is set (`BONEDRY_RENDER_FOCUS_RADIUS`).
+    pub focus_radius_m: Option<f64>,
 }
 
 impl Default for ContactSheetConfig {
@@ -30,9 +34,24 @@ impl Default for ContactSheetConfig {
             draw_chrome: true,
             draw_bones: true,
             draw_ground_grid: true,
+            focus_link: None,
+            focus_radius_m: None,
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
+            if let Ok(val) = std::env::var("BONEDRY_RENDER_FOCUS") {
+                let t = val.trim();
+                if !t.is_empty() {
+                    cfg.focus_link = Some(t.to_string());
+                }
+            }
+            if let Ok(val) = std::env::var("BONEDRY_RENDER_FOCUS_RADIUS") {
+                if let Ok(r) = val.parse::<f64>() {
+                    if r.is_finite() && r > 0.01 {
+                        cfg.focus_radius_m = Some(r.clamp(0.05, 5.0));
+                    }
+                }
+            }
             if let Ok(val) = std::env::var("BONEDRY_RENDER_TILE") {
                 if let Some((w, h)) = val.split_once('x') {
                     if let (Ok(pw), Ok(ph)) = (w.parse::<usize>(), h.parse::<usize>()) {
@@ -101,7 +120,25 @@ pub fn render_contact_sheet_png(
     let view_dir = Vec3::new(0.68, -0.62, 0.39).normalize_or_zero();
     let eye = center + view_dir * dist;
     let aspect = (cfg.tile_width as f64) / (cfg.tile_height.max(1) as f64);
-    let cam = Camera::look_at(eye, center, Vec3::Z, fov_deg, aspect);
+    let default_cam = Camera::look_at(eye, center, Vec3::Z, fov_deg, aspect);
+
+    let focus_subtree: Option<Vec<LinkId>> = cfg.focus_link.as_deref().and_then(|fname| {
+        let fid = rig.link_id(fname)?;
+        let mut sub = vec![fid];
+        let mut seen = HashSet::new();
+        seen.insert(fid);
+        let mut i = 0;
+        while i < sub.len() {
+            let u = sub[i];
+            i += 1;
+            for j in &rig.joints {
+                if !j.is_loop_closure && j.parent == u && seen.insert(j.child) {
+                    sub.push(j.child);
+                }
+            }
+        }
+        Some(sub)
+    });
 
     let duration = clip.map(|c| c.duration).unwrap_or(0.0);
     let half_bin = if n_tiles > 1 && duration > 0.0 {
@@ -126,6 +163,31 @@ pub fn render_contact_sheet_png(
             None => rig.links.iter().map(|l| l.rest_world).collect(),
         };
 
+        let (focus_cam, show_grid) = if let Some(ref fsub) = focus_subtree {
+            let mut fbb = bonedry_core::Aabb::EMPTY;
+            for &lid in fsub {
+                let p = poses[lid.0];
+                fbb.expand_point(p.pos);
+                if let Some(tl) = rig.links[lid.0].bone_tail_local {
+                    fbb.expand_point(p.transform_point(tl));
+                }
+            }
+            let fc = if fbb.is_empty() { center } else { fbb.center() };
+            let fr = cfg
+                .focus_radius_m
+                .unwrap_or_else(|| (0.5 * fbb.diagonal()).max(0.18));
+            let fdist = fr / (0.5 * fov_deg.to_radians()).tan() * 1.25;
+            // Frame lateral focus bones from the matching side (+Y for left, -Y for right) so torso never occludes them
+            let lat_sign = if fc.y > center.y + 0.05 { 1.0 } else { -1.0 };
+            let focus_dir = Vec3::new(0.68, 0.62 * lat_sign, 0.36).normalize_or_zero();
+            let feye = fc + focus_dir * fdist;
+            let show_g = cfg.draw_ground_grid && (fc.z - swept_bb.min.z) <= fr * 1.5;
+            (Some(Camera::look_at(feye, fc, Vec3::Z, fov_deg, aspect)), show_g)
+        } else {
+            (None, cfg.draw_ground_grid)
+        };
+        let cam: &Camera = focus_cam.as_ref().unwrap_or(&default_cam);
+
         // Determine which links are in swept collision during this tile's time window
         let mut red_links: HashSet<LinkId> = HashSet::new();
         let mut hit_points: Vec<Vec3> = Vec::new();
@@ -143,9 +205,17 @@ pub fn render_contact_sheet_png(
         let rw = cfg.tile_width * ss;
         let rh = cfg.tile_height * ss;
         let scale_px = ((rw as f64) / 320.0).max(1.0);
-        let line_r = (scale_px * 0.45).round() as i32;
+        let line_r = if focus_subtree.is_some() {
+            (scale_px * 0.35).round() as i32
+        } else {
+            (scale_px * 0.45).round() as i32
+        };
         let joint_r = (scale_px * 2.2).round().max(2.0) as i32;
-        let bone_joint_r = (scale_px * 1.8).round().max(2.0) as i32;
+        let bone_joint_r = if focus_subtree.is_some() {
+            (scale_px * 1.15).round().max(1.0) as i32
+        } else {
+            (scale_px * 1.8).round().max(2.0) as i32
+        };
         let foot_r = (scale_px * 3.6).round().max(3.0) as i32;
         let hit_r = (scale_px * 4.2).round().max(4.0) as i32;
         let hit_arm = (scale_px * 7.5).round().max(7.0) as i32;
@@ -153,7 +223,7 @@ pub fn render_contact_sheet_png(
         let mut fb = Framebuffer::new_with_theme(rw, rh, cfg.dark_theme);
 
         // Subtle Z=min ground grid
-        if cfg.draw_ground_grid {
+        if show_grid {
             let gz = swept_bb.min.z;
             let span = radius * 1.4;
             let steps = 4i32;
@@ -182,7 +252,7 @@ pub fn render_contact_sheet_png(
         for (li, link) in rig.links.iter().enumerate() {
             if let Some(ref mesh) = link.mesh {
                 let tint_red = red_links.contains(&link.id);
-                fb.draw_mesh(mesh, &poses[li], &cam, (li + 1) as u16, tint_red);
+                fb.draw_mesh(mesh, &poses[li], cam, (li + 1) as u16, tint_red);
             }
         }
         // Rasterize equipped weapons & props mounted on sockets
@@ -192,7 +262,7 @@ pub fn render_contact_sheet_png(
                 fb.draw_mesh(
                     &prop.mesh,
                     &w_tf,
-                    &cam,
+                    cam,
                     (rig.links.len() + rig.skinned_meshes.len() + rig.cloths.len() + 64 + pi) as u16,
                     false,
                 );
@@ -206,7 +276,7 @@ pub fn render_contact_sheet_png(
             fb.draw_mesh(
                 &deformed_mesh,
                 &Transform::IDENTITY,
-                &cam,
+                cam,
                 (rig.links.len() + si + 1) as u16,
                 false,
             );
@@ -228,7 +298,7 @@ pub fn render_contact_sheet_png(
             fb.draw_mesh(
                 &cm,
                 &Transform::IDENTITY,
-                &cam,
+                cam,
                 (rig.links.len() + rig.skinned_meshes.len() + ci + 1) as u16,
                 false,
             );
@@ -455,4 +525,39 @@ pub fn render_contact_sheet_png(
     }
 
     encode_rgb_png(total_w as u32, total_h as u32, &sheet_rgb)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn contact_sheet_focus_zooms_on_bone() {
+        let mut rig = RigGraph::new("focus_test");
+        let root = rig.add_bone_world("hips", None, Vec3::ZERO, Vec3::new(0.0, 0.0, 0.3), None);
+        let hand = rig.add_bone_world(
+            "leftHand",
+            Some(root),
+            Vec3::new(0.0, 0.3, 0.8),
+            Vec3::new(0.05, 0.35, 0.72),
+            None,
+        );
+        let _finger = rig.add_bone_world(
+            "leftIndexDistal",
+            Some(hand),
+            Vec3::new(0.05, 0.35, 0.72),
+            Vec3::new(0.06, 0.38, 0.65),
+            None,
+        );
+        let cfg = ContactSheetConfig {
+            tile_width: 128,
+            tile_height: 96,
+            ssaa: 1,
+            focus_link: Some("leftHand".into()),
+            focus_radius_m: Some(0.16),
+            ..ContactSheetConfig::default()
+        };
+        let png = render_contact_sheet_png(&rig, None, None, &cfg);
+        assert!(png.starts_with(b"\x89PNG"));
+    }
 }

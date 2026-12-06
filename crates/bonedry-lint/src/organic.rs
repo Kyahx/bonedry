@@ -82,10 +82,22 @@ pub fn check_organic_and_skinning(rig: &RigGraph, clip: Option<&Clip>, cfg: &Lin
                 let mut worst_pen = 0.0f64;
                 let mut worst_pen_t = 0.0f64;
 
+                let foot_tail_local = fl
+                    .rest_world
+                    .inverse_rigid()
+                    .transform_point(rig.bone_segment_world(fl.id).1);
+                let tail_stance_z_max = ground_foot_z + 0.10;
+
                 for i in 1..n {
                     let dt = (c.times[i] - c.times[i - 1]).max(1e-6);
                     let p0 = tr.positions[i - 1];
                     let p1 = tr.positions[i];
+                    let t0_z = bonedry_core::Transform::from_pos_rot(p0, tr.rotations[i - 1])
+                        .transform_point(foot_tail_local)
+                        .z;
+                    let t1_z = bonedry_core::Transform::from_pos_rot(p1, tr.rotations[i])
+                        .transform_point(foot_tail_local)
+                        .z;
                     let z_mid = 0.5 * (p0.z + p1.z);
                     let vz = (p1.z - p0.z).abs() / dt;
 
@@ -97,7 +109,14 @@ pub fn check_organic_and_skinning(rig: &RigGraph, clip: Option<&Clip>, cfg: &Lin
                     }
 
                     // Stance detection: both endpoints grounded & vertical speed small
-                    if p0.z <= stance_z_max && p1.z <= stance_z_max && z_mid <= stance_z_max && vz <= 0.15 {
+                    // Also check foot ball/toe endpoint so plantar/dorsiflexed foot stance stays bounded
+                    if p0.z <= stance_z_max
+                        && p1.z <= stance_z_max
+                        && t0_z <= tail_stance_z_max
+                        && t1_z <= tail_stance_z_max
+                        && z_mid <= stance_z_max
+                        && vz <= 0.15
+                    {
                         let vx = (p1.x - p0.x) / dt;
                         let vy = (p1.y - p0.y) / dt;
                         // Cancel declared forward travel speed for in-place walk cycles

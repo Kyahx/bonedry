@@ -118,6 +118,7 @@ fn rotational_conservative_advancement_catches_midframe_tunneling_collision() {
         facial: None,
         max_loop_residual_m: 0.0,
         peak_joint_torques: Vec::new(),
+        joint_limit_exceedances: Vec::new(),
     };
 
     let rep = check_swept_collisions(&rig, &clip, 1e-4);

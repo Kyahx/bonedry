@@ -279,6 +279,36 @@ pub fn check_smoothness_and_limits(rig: &RigGraph, clip: &Clip, cfg: &LintConfig
             }
         }
 
+        for (jname, overshoot_rad) in &clip.joint_limit_exceedances {
+            let deg = overshoot_rad.to_degrees();
+            if deg > 1.0 {
+                let links = rig
+                    .joint_by_name(jname)
+                    .map(|j| {
+                        vec![
+                            rig.links[j.parent.0].name.clone(),
+                            rig.links[j.child.0].name.clone(),
+                        ]
+                    })
+                    .unwrap_or_default();
+                report.push(LintIssue {
+                    severity: if deg > 15.0 {
+                        LintSeverity::Error
+                    } else {
+                        LintSeverity::Warning
+                    },
+                    code: "JOINT_LIMIT_VIOLATION".into(),
+                    message: format!(
+                        "joint '{}' exceeded anatomical limit by {:.2} deg (clamped)",
+                        jname, deg
+                    ),
+                    time_range: None,
+                    links,
+                    contact_point: None,
+                });
+            }
+        }
+
         for (jname, peak_tau) in &clip.peak_joint_torques {
             if let Some(j) = rig.joint_by_name(jname) {
                 if let Some(limit) = j.max_torque {
