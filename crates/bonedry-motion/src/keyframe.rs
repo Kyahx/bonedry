@@ -1,6 +1,6 @@
 use crate::procedural::EaseMode;
 use bonedry_core::{
-    Clip, Joint, JointKind, LinkId, LinkTrack, Quat, RigGraph, Transform, Vec3,
+    Clip, Joint, JointKind, LinkId, LinkTrack, MorphTrack, Quat, RigGraph, Transform, Vec3,
 };
 use bonedry_solve::solve_two_bone_ik;
 use std::f64::consts::PI;
@@ -58,6 +58,15 @@ pub struct AimRule {
     pub weight: f64,
 }
 
+/// Keyframe on a named morph target (`target`) scalar weight `[0, 1]` at `time_s`.
+#[derive(Debug, Clone)]
+pub struct MorphKeySpec {
+    pub time_s: f64,
+    pub target: String,
+    pub weight: f64,
+    pub ease: EaseMode,
+}
+
 /// Specification for a multi-keyframe, pinned-foot character animation clip.
 #[derive(Debug, Clone)]
 pub struct KeyframeClipSpec {
@@ -71,6 +80,7 @@ pub struct KeyframeClipSpec {
     pub pins: Vec<FootPinSpec>,
     pub couplings: Vec<CouplingRule>,
     pub aims: Vec<AimRule>,
+    pub morph_keys: Vec<MorphKeySpec>,
 }
 
 /// Mirror keys and foot pins from `from_prefix` (or `_L`/`_R` suffix) onto the opposite side,
@@ -169,9 +179,45 @@ fn euler_deg_to_quat(deg: Vec3) -> Quat {
     Quat::from_euler_xyz(deg.x.to_radians(), deg.y.to_radians(), deg.z.to_radians())
 }
 
+fn quat_to_euler_xyz(q: Quat) -> (f64, f64, f64) {
+    let m = q.normalize().to_mat3();
+    let sy = -m.get(2, 0);
+    if sy.abs() < 0.99999 {
+        let ry = sy.clamp(-1.0, 1.0).asin();
+        let rx = m.get(2, 1).atan2(m.get(2, 2));
+        let rz = m.get(1, 0).atan2(m.get(0, 0));
+        (rx, ry, rz)
+    } else {
+        let ry = sy.signum() * (PI * 0.5);
+        let rz = (-m.get(0, 1)).atan2(m.get(1, 1));
+        (0.0, ry, rz)
+    }
+}
+
 fn clamp_delta_to_joint_limits(delta: Quat, bone_axis_world: Vec3, joint: &Joint) -> (Quat, f64) {
     let mut q = delta.normalize();
     let mut max_exceed = 0.0f64;
+
+    if let Some([rx_lim, ry_lim, rz_lim]) = joint.euler_limits_rad {
+        let (ex, ey, ez) = quat_to_euler_xyz(q);
+        let clamp_axis = |v: f64, (lo, hi): (f64, f64)| -> (f64, f64) {
+            if v < lo {
+                (lo, lo - v)
+            } else if v > hi {
+                (hi, v - hi)
+            } else {
+                (v, 0.0)
+            }
+        };
+        let (cx, ox) = clamp_axis(ex, rx_lim);
+        let (cy, oy) = clamp_axis(ey, ry_lim);
+        let (cz, oz) = clamp_axis(ez, rz_lim);
+        let o = ox.max(oy).max(oz);
+        if o > 1e-6 {
+            max_exceed = max_exceed.max(o);
+            q = Quat::from_euler_xyz(cx, cy, cz);
+        }
+    }
 
     if let JointKind::Ball {
         swing_limit,
@@ -330,6 +376,46 @@ fn sample_mov_channel(ch: &[(f64, Vec3, EaseMode)], t: f64, duration: f64, loope
         };
         let u = (dt / span).clamp(0.0, 1.0);
         return v_last.lerp(v_first, ease_first.eval(u));
+    }
+    if t_q < ch[0].0 {
+        ch[0].1
+    } else {
+        ch.last().unwrap().1
+    }
+}
+
+fn sample_scalar_channel(ch: &[(f64, f64, EaseMode)], t: f64, duration: f64, looped: bool) -> f64 {
+    if ch.is_empty() {
+        return 0.0;
+    }
+    if ch.len() == 1 {
+        return ch[0].1;
+    }
+    let t_q = if looped && duration > 1e-9 {
+        t.rem_euclid(duration)
+    } else {
+        t.clamp(0.0, duration)
+    };
+    for w in ch.windows(2) {
+        let (t0, v0, _) = w[0];
+        let (t1, v1, ease1) = w[1];
+        if t_q >= t0 - 1e-9 && t_q <= t1 + 1e-9 {
+            let span = (t1 - t0).max(1e-9);
+            let u = ((t_q - t0) / span).clamp(0.0, 1.0);
+            return v0 + (v1 - v0) * ease1.eval(u);
+        }
+    }
+    if looped && duration > 1e-9 {
+        let (t_last, v_last, _) = *ch.last().unwrap();
+        let (t_first, v_first, ease_first) = ch[0];
+        let span = (duration - t_last + t_first).max(1e-9);
+        let dt = if t_q >= t_last {
+            t_q - t_last
+        } else {
+            duration - t_last + t_q
+        };
+        let u = (dt / span).clamp(0.0, 1.0);
+        return v_last + (v_first - v_last) * ease_first.eval(u);
     }
     if t_q < ch[0].0 {
         ch[0].1
@@ -775,6 +861,36 @@ pub fn generate_keyframed_clip(rig: &RigGraph, spec: &KeyframeClipSpec) -> Clip 
 
     clip.link_tracks = tracks;
 
+    // Sample any keyed facial/shape morph tracks onto `clip.morph_tracks`
+    if !spec.morph_keys.is_empty() {
+        let mut grouped: std::collections::BTreeMap<String, Vec<(f64, f64, EaseMode)>> =
+            std::collections::BTreeMap::new();
+        for mk in &spec.morph_keys {
+            grouped
+                .entry(mk.target.clone())
+                .or_default()
+                .push((mk.time_s, mk.weight, mk.ease));
+        }
+        for (target_name, mut ch) in grouped {
+            ch.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut weights: Vec<f32> = clip
+                .times
+                .iter()
+                .map(|&t| {
+                    let v = sample_scalar_channel(&ch, t, spec.duration, spec.looped);
+                    v.clamp(0.0, 2.0) as f32
+                })
+                .collect();
+            if spec.looped && n_frames >= 2 {
+                weights[n_frames - 1] = weights[0];
+            }
+            clip.morph_tracks.push(MorphTrack {
+                target_name,
+                weights,
+            });
+        }
+    }
+
     for (ji, ov) in max_joint_exceed.into_iter().enumerate() {
         if ov > 1e-4 {
             clip.joint_limit_exceedances
@@ -841,6 +957,7 @@ mod tests {
                 pins,
                 couplings: Vec::new(),
                 aims: Vec::new(),
+                morph_keys: Vec::new(),
             },
         );
         let l_rot = clip.link_tracks[l_ua.0].rotations[0];
@@ -924,6 +1041,7 @@ mod tests {
                     links: vec![spine, chest, uchest],
                 }],
                 aims: Vec::new(),
+                morph_keys: Vec::new(),
             },
         );
         // Verify spread gave spine 4 deg, chest 8 deg, upperChest 12 deg in world space
@@ -962,15 +1080,9 @@ mod tests {
         let mut rig = make_test_humanoid();
         let l_ua = rig.link_id("leftUpperArm").unwrap();
         let r_ua = rig.link_id("rightUpperArm").unwrap();
-        // Set twist limit [-30, 30] deg on both arms directly on Ball joints
-        for lid in [l_ua, r_ua] {
-            if let Some(j) = rig.joints.iter_mut().find(|j| j.child == lid && !j.is_loop_closure) {
-                j.kind = JointKind::Ball {
-                    swing_limit: Some(100.0_f64.to_radians()),
-                    twist_limit: Some((-30.0_f64.to_radians(), 30.0_f64.to_radians())),
-                };
-            }
-        }
+        // Set twist limit [-30, 30] deg on both arms (mirrored)
+        rig.set_bone_limits(l_ua, None, Some(100.0), Some((-30.0, 30.0))).unwrap();
+        rig.set_bone_limits(r_ua, None, Some(100.0), Some((-30.0, 30.0))).unwrap();
 
         let mut keys = vec![KeyframeSpec {
             time_s: 0.0,
@@ -997,6 +1109,7 @@ mod tests {
                 pins,
                 couplings: Vec::new(),
                 aims: Vec::new(),
+                morph_keys: Vec::new(),
             },
         );
         assert_eq!(clip.joint_limit_exceedances.len(), 2);

@@ -23,6 +23,12 @@ pub struct JointTrack {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MorphTrack {
+    pub target_name: String,
+    pub weights: Vec<f32>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Clip {
     pub name: String,
     pub duration: f64,
@@ -32,6 +38,8 @@ pub struct Clip {
     pub times: Vec<f64>,
     pub link_tracks: Vec<LinkTrack>,
     pub joint_tracks: Vec<JointTrack>,
+    #[serde(default)]
+    pub morph_tracks: Vec<MorphTrack>,
     #[serde(default)]
     pub cloth_tracks: Vec<ClothTrack3D>,
     /// Sampled per-frame guide-interpolated 3D groom curve CVs (`UsdGeomBasisCurves`).
@@ -82,6 +90,7 @@ impl Clip {
             times,
             link_tracks: Vec::new(),
             joint_tracks: Vec::new(),
+            morph_tracks: Vec::new(),
             cloth_tracks: Vec::new(),
             groom_tracks: Vec::new(),
             is_stylized_stepped: false,
@@ -101,6 +110,50 @@ impl Clip {
 
     pub fn num_frames(&self) -> usize {
         self.times.len()
+    }
+
+    /// Sample scalar morph target weights aligned with `mesh.morph_targets` at clip time `t`.
+    pub fn sample_morph_weights(&self, mesh: &crate::mesh::TriMesh, t: f64) -> Vec<f32> {
+        if mesh.morph_targets.is_empty() {
+            return Vec::new();
+        }
+        if self.times.is_empty() || self.morph_tracks.is_empty() {
+            return vec![0.0; mesh.morph_targets.len()];
+        }
+        let last = self.times.len() - 1;
+        let (idx0, idx1, alpha) = if t <= self.times[0] || self.times.len() == 1 {
+            (0, 0, 0.0f32)
+        } else if t >= self.times[last] {
+            (last, last, 0.0f32)
+        } else {
+            let idx = self
+                .times
+                .partition_point(|&tk| tk <= t)
+                .saturating_sub(1)
+                .min(last - 1);
+            let t0 = self.times[idx];
+            let t1 = self.times[idx + 1];
+            let a = if (t1 - t0).abs() > 1e-12 {
+                ((t - t0) / (t1 - t0)).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            (idx, idx + 1, a)
+        };
+        mesh.morph_targets
+            .iter()
+            .map(|mt| {
+                self.morph_tracks
+                    .iter()
+                    .find(|tr| tr.target_name == mt.name)
+                    .and_then(|tr| {
+                        let w0 = *tr.weights.get(idx0)?;
+                        let w1 = *tr.weights.get(idx1).unwrap_or(&w0);
+                        Some(w0 + (w1 - w0) * alpha)
+                    })
+                    .unwrap_or(0.0)
+            })
+            .collect()
     }
 
     /// Return this clip plus any additional clips bundled via `pack_clips([...])`.

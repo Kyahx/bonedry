@@ -65,7 +65,7 @@ pub use rig_rl::{
 pub use inertialize::{transition_inertial_quintic, QuinticInertializer};
 pub use keyframe::{
     generate_keyframed_clip, mirror_side_keys, AimRule, CouplingRule, FootPinSpec,
-    KeyframeClipSpec, KeyframeSpec,
+    KeyframeClipSpec, KeyframeSpec, MorphKeySpec,
 };
 pub use locomotion::{
     apply_secondary_chain, generate_walk_cycle, InertializerConfig, StrideWheelConfig,

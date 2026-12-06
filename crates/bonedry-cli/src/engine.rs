@@ -9,8 +9,8 @@ use bonedry_core::dsl::{parse_program, Arg, CallExpr, PipeExpr, Stmt, Value};
 use bonedry_core::{
     Axis, Clip, Clip2D, DeformMode, DrawOrderEvent2D, EqualityConstraint, EqualityConstraint2D,
     EquippedProp3D, ExportArtifact, ExportContext, JointKind, Link, LinkId, LinkTrack, LintReport,
-    PistonSpec, Quat, Rig2D, RigGraph, SceneDomain, SkinBinding, Socket3D, TendonSpec, Transform,
-    TriMesh, TxStore, Vec3,
+    MorphTrack, PistonSpec, Quat, Rig2D, RigGraph, SceneDomain, SkinBinding, Socket3D, TendonSpec,
+    Transform, TriMesh, TxStore, Vec3,
 };
 use bonedry_export::{
     import_bvh_str, import_glb_animated_bytes, import_glb_bytes, AddonRegistry, BvhImportOptions,
@@ -23,8 +23,8 @@ use bonedry_motion::{
     rollout_balance_policy, rollout_rig_policy, smooth_clip_spring, transition_inertial_quintic,
     ActuateTarget, ActuateTarget2D, AimRule, BalanceEpisodeTelemetry, CouplingRule, EaseMode,
     ExplodeAxis, FootPinSpec, IkTrack2DSpec, IkTrackSpec, Keyframe2DSpec, KeyframeClipSpec,
-    KeyframeSpec, PolicyMlp, RigEpisodeTelemetry, RigRlSpec, RigRolloutConfig, ShoveEvent,
-    StrideWheelConfig, WindSwayConfig, BALANCE_ACT_DIM, BALANCE_OBS_DIM,
+    KeyframeSpec, MorphKeySpec, PolicyMlp, RigEpisodeTelemetry, RigRlSpec, RigRolloutConfig,
+    ShoveEvent, StrideWheelConfig, WindSwayConfig, BALANCE_ACT_DIM, BALANCE_OBS_DIM,
 };
 use bonedry_render::{render_balance_telemetry_sheet_png, render_rig_telemetry_sheet_png};
 use bonedry_solve::{
@@ -61,7 +61,88 @@ pub(crate) struct KeyframeClipState {
     pub(crate) pins: Vec<FootPinSpec>,
     pub(crate) couplings: Vec<CouplingRule>,
     pub(crate) aims: Vec<AimRule>,
+    pub(crate) morph_keys: Vec<MorphKeySpec>,
     pub(crate) in_place_speed: Option<f64>,
+}
+
+fn sample_morph_scalar(ch: &[(f64, f64, EaseMode)], t: f64, duration: f64, looped: bool) -> f64 {
+    if ch.is_empty() {
+        return 0.0;
+    }
+    if ch.len() == 1 {
+        return ch[0].1;
+    }
+    let t_q = if looped && duration > 1e-9 {
+        t.rem_euclid(duration)
+    } else {
+        t.clamp(0.0, duration)
+    };
+    for w in ch.windows(2) {
+        let (t0, v0, _) = w[0];
+        let (t1, v1, ease1) = w[1];
+        if t_q >= t0 - 1e-9 && t_q <= t1 + 1e-9 {
+            let span = (t1 - t0).max(1e-9);
+            let u = ((t_q - t0) / span).clamp(0.0, 1.0);
+            return v0 + (v1 - v0) * ease1.eval(u);
+        }
+    }
+    if looped && duration > 1e-9 {
+        let (t_last, v_last, _) = *ch.last().unwrap();
+        let (t_first, v_first, ease_first) = ch[0];
+        let span = (duration - t_last + t_first).max(1e-9);
+        let dt = if t_q >= t_last {
+            t_q - t_last
+        } else {
+            duration - t_last + t_q
+        };
+        let u = (dt / span).clamp(0.0, 1.0);
+        return v_last + (v_first - v_last) * ease_first.eval(u);
+    }
+    if t_q < ch[0].0 {
+        ch[0].1
+    } else {
+        ch.last().unwrap().1
+    }
+}
+
+fn apply_morph_keys_to_clip(clip: &mut Clip, morph_keys: &[MorphKeySpec]) {
+    if morph_keys.is_empty() || clip.times.is_empty() {
+        return;
+    }
+    let mut grouped: BTreeMap<String, Vec<(f64, f64, EaseMode)>> = BTreeMap::new();
+    for mk in morph_keys {
+        grouped
+            .entry(mk.target.clone())
+            .or_default()
+            .push((mk.time_s, mk.weight, mk.ease));
+    }
+    let n_frames = clip.times.len();
+    for (target_name, mut ch) in grouped {
+        ch.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut weights: Vec<f32> = clip
+            .times
+            .iter()
+            .map(|&t| {
+                let v = sample_morph_scalar(&ch, t, clip.duration, clip.looped);
+                v.clamp(0.0, 2.0) as f32
+            })
+            .collect();
+        if clip.looped && n_frames >= 2 {
+            weights[n_frames - 1] = weights[0];
+        }
+        if let Some(existing) = clip
+            .morph_tracks
+            .iter_mut()
+            .find(|tr| tr.target_name == target_name)
+        {
+            existing.weights = weights;
+        } else {
+            clip.morph_tracks.push(MorphTrack {
+                target_name,
+                weights,
+            });
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -492,6 +573,7 @@ impl BoneDryEngine {
                             pins: kf.pins.clone(),
                             couplings: kf.couplings.clone(),
                             aims: kf.aims.clone(),
+                            morph_keys: kf.morph_keys.clone(),
                         },
                     ))
                 } else if !actuates.is_empty() {
@@ -504,10 +586,26 @@ impl BoneDryEngine {
                         &actuates,
                         XpbdConfig::default(),
                     ))
+                } else if !kf.morph_keys.is_empty() {
+                    let mut rest_clip = Clip::new(name.clone(), duration, fps, looped);
+                    let nf = rest_clip.num_frames();
+                    rest_clip.link_tracks = rig
+                        .links
+                        .iter()
+                        .map(|l| LinkTrack {
+                            link_id: l.id,
+                            link_name: l.name.clone(),
+                            positions: vec![l.rest_world.pos; nf],
+                            rotations: vec![l.rest_world.rot; nf],
+                            scales: vec![l.rest_world.scale; nf],
+                        })
+                        .collect();
+                    Some(rest_clip)
                 } else {
                     None
                 };
                 if let Some(ref mut c) = final_clip {
+                    apply_morph_keys_to_clip(c, &kf.morph_keys);
                     if !rig.cloths.is_empty() && c.cloth_tracks.is_empty() {
                         simulate_cloth_3d(&rig, c, &ClothSim3DConfig::default());
                     }
@@ -1408,6 +1506,7 @@ impl BoneDryEngine {
                             fps,
                             looped,
                             actuates,
+                            kf,
                             clip,
                             lint_cfg: lc,
                         } = finalized
@@ -1427,6 +1526,7 @@ impl BoneDryEngine {
                             fps,
                             looped,
                             actuates,
+                            kf,
                             clip: Some(c),
                             lint_cfg: lc,
                         })
@@ -1877,6 +1977,60 @@ impl BoneDryEngine {
                 recompute_rig_inertia(&mut rig, density);
                 Ok(RuntimeVal::Rig(rig))
             }
+            "morph" => {
+                let mut rig = expect_rig(input, "morph()")?;
+                let mname = get_pos_or_kw(&call.args, 0, "name")
+                    .ok_or("morph() requires name=...")?
+                    .as_str()?
+                    .to_string();
+                let center = get_kw(&call.args, "at")
+                    .or_else(|| get_kw(&call.args, "center"))
+                    .ok_or("morph() requires at=(x,y,z)")?
+                    .as_vec3()?
+                    * sc;
+                let radius = get_kw(&call.args, "radius")
+                    .ok_or("morph() requires radius=...")?
+                    .as_f64()?
+                    * sc;
+                let delta = get_kw(&call.args, "delta")
+                    .ok_or("morph() requires delta=(dx,dy,dz)")?
+                    .as_vec3()?
+                    * sc;
+                let mirror_y = get_kw(&call.args, "mirror_y")
+                    .map(|v| v.as_bool())
+                    .transpose()?
+                    .unwrap_or(true);
+                let z_min = get_kw(&call.args, "z_min")
+                    .map(|v| v.as_f64())
+                    .transpose()?
+                    .map(|z| z * sc);
+                let z_max = get_kw(&call.args, "z_max")
+                    .map(|v| v.as_f64())
+                    .transpose()?
+                    .map(|z| z * sc);
+                let mesh_filter = get_kw(&call.args, "mesh")
+                    .map(|v| v.as_str())
+                    .transpose()?;
+                let mut applied = 0usize;
+                for sm in &mut rig.skinned_meshes {
+                    if mesh_filter.is_none_or(|mf| sm.name == mf || sm.mesh.name == mf) {
+                        Arc::make_mut(&mut sm.mesh).add_morph_stroke_clipped(
+                            &mname,
+                            center,
+                            radius,
+                            delta,
+                            mirror_y,
+                            z_min,
+                            z_max,
+                        );
+                        applied += 1;
+                    }
+                }
+                if applied == 0 {
+                    return Err("morph(): no matching skinned mesh on rig".into());
+                }
+                Ok(RuntimeVal::Rig(rig))
+            }
             "animate" => {
                 let (rig, pos_clip_name) = if let RuntimeVal::Rig(r) = input {
                     let cname = get_pos_or_kw(&call.args, 0, "name")
@@ -1986,6 +2140,56 @@ impl BoneDryEngine {
                     actuates,
                     kf,
                     clip: None,
+                    lint_cfg: lc,
+                })
+            }
+            "morph_key" => {
+                let RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    mut kf,
+                    clip,
+                    lint_cfg: lc,
+                } = input
+                else {
+                    return Err("morph_key() must follow animate()".into());
+                };
+                let time_s = get_pos_or_kw(&call.args, 0, "t")
+                    .ok_or("morph_key() requires time t=...")?
+                    .as_f64()?;
+                let target = get_pos_or_kw(&call.args, 1, "target")
+                    .or_else(|| get_kw(&call.args, "name"))
+                    .ok_or("morph_key() requires target=...")?
+                    .as_str()?
+                    .to_string();
+                let weight = get_pos_or_kw(&call.args, 2, "weight")
+                    .or_else(|| get_kw(&call.args, "value"))
+                    .ok_or("morph_key() requires weight=...")?
+                    .as_f64()?;
+                let ease = get_kw(&call.args, "ease")
+                    .map(|v| v.as_str())
+                    .transpose()?
+                    .map(EaseMode::parse)
+                    .unwrap_or(EaseMode::Smoothstep);
+                kf.morph_keys.push(MorphKeySpec {
+                    time_s,
+                    target,
+                    weight,
+                    ease,
+                });
+                Ok(RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    kf,
+                    clip,
                     lint_cfg: lc,
                 })
             }
@@ -2308,6 +2512,7 @@ impl BoneDryEngine {
                         pins: kf.pins.clone(),
                         couplings: kf.couplings.clone(),
                         aims: kf.aims.clone(),
+                        morph_keys: kf.morph_keys.clone(),
                     },
                 );
                 Ok(RuntimeVal::ClipBuilder {
@@ -3101,6 +3306,7 @@ impl BoneDryEngine {
                             pins: kf.pins.clone(),
                             couplings: kf.couplings.clone(),
                             aims: kf.aims.clone(),
+                            morph_keys: kf.morph_keys.clone(),
                         },
                     )
                 } else if !actuates.is_empty() {

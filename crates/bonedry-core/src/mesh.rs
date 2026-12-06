@@ -52,6 +52,13 @@ impl Default for MaterialPbr {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MorphTarget {
+    pub name: String,
+    /// Per-vertex local position displacements (Z-up meters), aligned with `TriMesh::positions`.
+    pub position_deltas: Vec<Vec3>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TriMesh {
     pub name: String,
     pub positions: Vec<Vec3>,
@@ -60,6 +67,8 @@ pub struct TriMesh {
     pub uvs: Vec<[f32; 2]>,
     pub indices: Vec<[u32; 3]>,
     pub material: MaterialPbr,
+    #[serde(default)]
+    pub morph_targets: Vec<MorphTarget>,
 }
 
 impl TriMesh {
@@ -71,9 +80,84 @@ impl TriMesh {
             uvs: Vec::new(),
             indices,
             material: MaterialPbr::default(),
+            morph_targets: Vec::new(),
         };
         mesh.recompute_normals();
         mesh
+    }
+
+    /// Add or accumulate a smooth radial localized sculpt stroke into named `morph_targets` (`name`),
+    /// optionally restricted to vertices whose Z coordinate lies inside `[z_min, z_max]`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_morph_stroke_clipped(
+        &mut self,
+        name: impl Into<String>,
+        center: Vec3,
+        radius: f64,
+        delta: Vec3,
+        mirror_y: bool,
+        z_min: Option<f64>,
+        z_max: Option<f64>,
+    ) {
+        let r = radius.max(1e-5);
+        let name_str = name.into();
+        let mirror_center = Vec3::new(center.x, -center.y, center.z);
+        let mirror_delta = Vec3::new(delta.x, -delta.y, delta.z);
+        let falloff = |p: Vec3, c: Vec3| -> f64 {
+            let d = (p - c).length();
+            if d >= r {
+                0.0
+            } else {
+                let u = 1.0 - d / r;
+                u * u * (3.0 - 2.0 * u)
+            }
+        };
+        let deltas: Vec<Vec3> = self
+            .positions
+            .iter()
+            .map(|&p| {
+                if z_min.is_some_and(|lo| p.z < lo) || z_max.is_some_and(|hi| p.z > hi) {
+                    return Vec3::ZERO;
+                }
+                let w0 = falloff(p, center);
+                if mirror_y && center.y.abs() > 1e-6 {
+                    let w1 = falloff(p, mirror_center);
+                    let wsum = (w0 + w1).max(1e-9);
+                    let scale = (w0 + w1).min(1.0) / wsum;
+                    (delta * w0 + mirror_delta * w1) * scale
+                } else {
+                    delta * w0
+                }
+            })
+            .collect();
+        if let Some(existing) = self.morph_targets.iter_mut().find(|m| m.name == name_str) {
+            if existing.position_deltas.len() == deltas.len() {
+                for (acc, add) in existing.position_deltas.iter_mut().zip(deltas.iter()) {
+                    *acc += *add;
+                }
+            } else {
+                existing.position_deltas = deltas;
+            }
+        } else {
+            self.morph_targets.push(MorphTarget {
+                name: name_str,
+                position_deltas: deltas,
+            });
+        }
+    }
+
+    /// Add or accumulate a smooth radial localized sculpt stroke into named `morph_targets` (`name`).
+    /// When `mirror_y` is true and `center.y.abs() > 1e-6`, mirrors both `center.y` and `delta.y`
+    /// across `Y = 0` for bilateral facial expressions (brows, eyelids, cheeks, mouth corners).
+    pub fn add_morph_stroke(
+        &mut self,
+        name: impl Into<String>,
+        center: Vec3,
+        radius: f64,
+        delta: Vec3,
+        mirror_y: bool,
+    ) {
+        self.add_morph_stroke_clipped(name, center, radius, delta, mirror_y, None, None);
     }
 
     pub fn with_color(mut self, r: f32, g: f32, b: f32) -> Self {
@@ -154,6 +238,18 @@ impl TriMesh {
             .iter()
             .map(|&n| tf.transform_dir(n).normalize_or_zero())
             .collect();
+        let morph_targets = self
+            .morph_targets
+            .iter()
+            .map(|mt| MorphTarget {
+                name: mt.name.clone(),
+                position_deltas: mt
+                    .position_deltas
+                    .iter()
+                    .map(|&d| tf.transform_dir(d))
+                    .collect(),
+            })
+            .collect();
         Self {
             name: self.name.clone(),
             positions,
@@ -161,6 +257,7 @@ impl TriMesh {
             uvs: self.uvs.clone(),
             indices: self.indices.clone(),
             material: self.material.clone(),
+            morph_targets,
         }
     }
 
