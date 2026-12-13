@@ -69,13 +69,21 @@ impl Default for TextureSampler {
     }
 }
 
-/// Encoded image (PNG or JPEG bytes, unchanged) sampled with `TriMesh::texcoords`.
+/// Encoded image (PNG or JPEG bytes, unchanged) with its sampler and UV set.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TextureImage {
     pub mime_type: String,
     pub bytes: Vec<u8>,
     #[serde(default)]
     pub sampler: TextureSampler,
+    /// glTF `textureInfo.texCoord`. Only set 0 (`TriMesh::texcoords`) is stored, so the
+    /// exporter binds the texture only when this is 0 and the mesh has texcoords.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tex_coord: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -148,6 +156,17 @@ pub struct TriMesh {
     /// Linear RGBA vertex colors, with one entry per vertex when present.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub colors: Vec<[f32; 4]>,
+    /// Contiguous triangle ranges with their own materials, in index order. Empty means
+    /// `material` applies to every triangle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub material_groups: Vec<MaterialGroup>,
+}
+
+/// Triangles `triangles` of a `TriMesh` use `material` (one glTF primitive each).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaterialGroup {
+    pub triangles: std::ops::Range<usize>,
+    pub material: MaterialPbr,
 }
 
 impl TriMesh {
@@ -259,6 +278,7 @@ impl TriMesh {
                 })
                 .collect(),
             colors: self.colors.clone(),
+            material_groups: self.material_groups.clone(),
         }
     }
 

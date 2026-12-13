@@ -1,7 +1,8 @@
 use crate::coords::{gltf_to_z_up_quat, gltf_to_z_up_vec3};
 use bonedry_core::{
-    AlphaMode, Clip, JointKind, Link, LinkId, LinkTrack, MassProperties, MaterialPbr, Mat3, Quat,
-    RigGraph, SkinBinding, TextureImage, TextureSampler, Transform, TriMesh, Vec3,
+    AlphaMode, Clip, JointKind, Link, LinkId, LinkTrack, MassProperties, MaterialGroup,
+    MaterialPbr, Mat3, Quat, RigGraph, SkinBinding, TextureImage, TextureSampler, Transform,
+    TriMesh, Vec3,
 };
 use serde_json::Value;
 
@@ -383,6 +384,7 @@ fn parse_texture(json: &Value, bin: &[u8], info: &Value) -> Result<Option<Textur
         mime_type,
         bytes: bytes.to_vec(),
         sampler,
+        tex_coord: info["texCoord"].as_u64().unwrap_or(0) as u32,
     }))
 }
 
@@ -541,11 +543,13 @@ pub fn import_glb_bytes(bytes: &[u8]) -> Result<Vec<ImportedPart>, String> {
                 let mut texcoords = Vec::new();
                 let mut tangents = Vec::new();
                 let mut colors = Vec::new();
-                let mut material = None;
+                // Consecutive primitives with the same material form one triangle range.
+                let mut ranges: Vec<(Option<usize>, std::ops::Range<usize>)> = Vec::new();
 
                 if let Some(prims) = mesh_val["primitives"].as_array() {
                     for prim in prims {
                         let base_v = positions.len() as u32;
+                        let first_triangle = indices.len();
                         let pos_acc = prim["attributes"]["POSITION"]
                             .as_u64()
                             .ok_or("glTF primitive missing POSITION")?
@@ -618,15 +622,26 @@ pub fn import_glb_bytes(bytes: &[u8]) -> Result<Vec<ImportedPart>, String> {
                             }
                         }
 
-                        // One part has one material: the last primitive's material is kept.
-                        if let Some(mi) = prim["material"].as_u64() {
-                            material = Some(mi as usize);
+                        let material = prim["material"].as_u64().map(|mi| mi as usize);
+                        match ranges.last_mut() {
+                            Some((last, range)) if *last == material => range.end = indices.len(),
+                            _ if indices.len() == first_triangle => {}
+                            _ => ranges.push((material, first_triangle..indices.len())),
                         }
                     }
                 }
 
                 let mut tri_mesh = TriMesh::new(name.clone(), positions, indices);
-                tri_mesh.material = parse_material(&json, bin_bytes, material)?;
+                let first_material = ranges.first().and_then(|(material, _)| *material);
+                tri_mesh.material = parse_material(&json, bin_bytes, first_material)?;
+                if ranges.len() > 1 {
+                    for (material, triangles) in ranges {
+                        tri_mesh.material_groups.push(MaterialGroup {
+                            triangles,
+                            material: parse_material(&json, bin_bytes, material)?,
+                        });
+                    }
+                }
                 tri_mesh.texcoords = texcoords;
                 tri_mesh.tangents = tangents;
                 tri_mesh.colors = colors;

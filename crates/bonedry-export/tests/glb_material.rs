@@ -1,4 +1,6 @@
-use bonedry_core::{AlphaMode, MaterialPbr, RigGraph, TextureImage, TextureSampler, TriMesh, Vec3};
+use bonedry_core::{
+    AlphaMode, MaterialGroup, MaterialPbr, RigGraph, TextureImage, TextureSampler, TriMesh, Vec3,
+};
 use bonedry_export::{export_glb_bytes, import_glb_bytes};
 use serde_json::Value;
 use std::sync::Arc;
@@ -8,6 +10,7 @@ fn image(payload: &[u8], mime_type: &str) -> TextureImage {
         mime_type: mime_type.into(),
         bytes: payload.to_vec(),
         sampler: TextureSampler::default(),
+        tex_coord: 0,
     }
 }
 
@@ -153,4 +156,117 @@ fn legacy_material_json_reads_with_defaults() {
     assert_eq!(material.alpha_mode, AlphaMode::Opaque);
     assert!(!material.double_sided && !material.has_textures());
     assert_eq!(serde_json::to_value(&material).unwrap(), legacy);
+}
+
+#[test]
+fn textures_bind_only_to_primitives_with_their_texcoords() {
+    let mut untextured = textured_cube();
+    untextured.name = "no_uvs".into();
+    untextured.texcoords.clear();
+    let mut second_set = textured_cube();
+    second_set.name = "uv_set_1".into();
+    for slot in [
+        &mut second_set.material.base_color_texture,
+        &mut second_set.material.metallic_roughness_texture,
+        &mut second_set.material.normal_texture,
+        &mut second_set.material.occlusion_texture,
+    ] {
+        slot.as_mut().unwrap().tex_coord = 1;
+    }
+    let glb = export_glb_bytes(&rig_with(vec![untextured, second_set]), None).unwrap();
+    let doc = gltf_json(&glb);
+    for material in doc["materials"].as_array().unwrap() {
+        for key in ["normalTexture", "occlusionTexture"] {
+            assert!(material.get(key).is_none());
+        }
+        let pbr = &material["pbrMetallicRoughness"];
+        assert!(pbr.get("baseColorTexture").is_none());
+        assert!(pbr.get("metallicRoughnessTexture").is_none());
+    }
+    assert!(doc.get("images").is_none() && doc.get("textures").is_none());
+}
+
+#[test]
+fn texcoord_set_and_sampler_survive_import() {
+    let mut mesh = textured_cube();
+    let glb = export_glb_bytes(&rig_with(vec![mesh.clone()]), None).unwrap();
+    // Point the normal map at UV set 1 in the file; the importer keeps that choice.
+    let mut doc = gltf_json(&glb);
+    doc["materials"][0]["normalTexture"]["texCoord"] = 1.into();
+    let mut json = serde_json::to_vec(&doc).unwrap();
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let old_len = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+    let mut patched = glb[..12].to_vec();
+    patched.extend((json.len() as u32).to_le_bytes());
+    patched.extend(b"JSON");
+    patched.extend(&json);
+    patched.extend(&glb[20 + old_len..]);
+    let length = patched.len() as u32;
+    patched[8..12].copy_from_slice(&length.to_le_bytes());
+
+    let imported = import_glb_bytes(&patched).unwrap().remove(0).mesh;
+    mesh.material.normal_texture.as_mut().unwrap().tex_coord = 1;
+    assert_eq!(imported.material, mesh.material);
+}
+
+#[test]
+fn material_groups_round_trip_as_primitives_of_one_mesh() {
+    let mut mesh = TriMesh::make_box("layered_prop", 0.2, 0.2, 0.2);
+    mesh.texcoords = vec![[0.5, 0.5]; mesh.positions.len()];
+    let split = mesh.indices.len() / 2;
+    let mut glass = MaterialPbr {
+        name: "glass".into(),
+        base_color: [1., 1., 1., 0.2],
+        alpha_mode: AlphaMode::Blend,
+        double_sided: true,
+        ..MaterialPbr::default()
+    };
+    glass.base_color_texture = Some(image(b"\x89PNG\r\n\x1a\nGLASS", "image/png"));
+    mesh.material.name = "frame".into();
+    mesh.material_groups = vec![
+        MaterialGroup {
+            triangles: 0..split,
+            material: mesh.material.clone(),
+        },
+        MaterialGroup {
+            triangles: split..mesh.indices.len(),
+            material: glass,
+        },
+    ];
+
+    let glb = export_glb_bytes(&rig_with(vec![mesh.clone()]), None).unwrap();
+    let doc = gltf_json(&glb);
+    let primitives = doc["meshes"][0]["primitives"].as_array().unwrap();
+    assert_eq!(primitives.len(), 2);
+    assert_eq!(primitives[0]["attributes"], primitives[1]["attributes"]);
+
+    let parts = import_glb_bytes(&glb).unwrap();
+    assert_eq!(parts.len(), 1);
+    assert_eq!(parts[0].name, "layered_prop");
+    let imported = &parts[0].mesh;
+    assert_eq!(imported.material, mesh.material);
+    assert_eq!(imported.material_groups, mesh.material_groups);
+    // Each primitive reads its own copy of the shared vertices (as PR #16 does), so compare
+    // triangle corners rather than vertex indices.
+    let corners = |m: &TriMesh| -> Vec<[f32; 3]> {
+        let at = |i: u32| m.positions[i as usize].to_f32_array();
+        m.indices.iter().flatten().map(|&i| at(i)).collect()
+    };
+    assert_eq!(corners(imported), corners(&mesh));
+    assert_eq!(imported.texcoords.len(), 2 * mesh.texcoords.len());
+
+    // Imported groups own disjoint vertex ranges, so a second round trip is exact.
+    let again = export_glb_bytes(&rig_with(vec![imported.clone()]), None).unwrap();
+    let doc = gltf_json(&again);
+    let primitives = doc["meshes"][0]["primitives"].as_array().unwrap();
+    assert_ne!(primitives[0]["attributes"], primitives[1]["attributes"]);
+    let twice = import_glb_bytes(&again).unwrap().remove(0).mesh;
+    assert_eq!(twice.positions, imported.positions);
+    assert_eq!(twice.indices, imported.indices);
+    assert_eq!(twice.texcoords, imported.texcoords);
+    assert_eq!(twice.material_groups, imported.material_groups);
+
+    mesh.material_groups[1].triangles.start += 1;
+    let err = export_glb_bytes(&rig_with(vec![mesh]), None).unwrap_err();
+    assert!(err.contains("material groups must cover its triangles in order"), "{err}");
 }
