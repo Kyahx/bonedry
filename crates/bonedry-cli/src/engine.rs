@@ -13,7 +13,7 @@ use bonedry_core::{
     PistonSpec, Quat, Rig2D, RigGraph, SceneDomain, SkinBinding, Socket3D, TendonSpec, Transform,
     TriMesh, TxStore, Vec3,
 };
-use bonedry_core::side::{parse_side, Side};
+use bonedry_core::side::Side;
 use bonedry_export::{
     import_bvh_str, import_glb_animated_bytes, import_glb_bytes, AddonRegistry, BvhImportOptions,
 };
@@ -981,7 +981,7 @@ impl BoneDryEngine {
                 // Sides follow Blender's naming rules (`_L`, `.L`, `-L`, ` L`, `L_`, `left`), see `side.rs`.
                 let side = |key: &str, default: &'static str| -> Result<(String, Side), String> {
                     let v = get_kw(&call.args, key).map(|v| v.as_str()).transpose()?.unwrap_or(default);
-                    let s = parse_side(v).ok_or_else(|| {
+                    let s = Side::from_marker(v).ok_or_else(|| {
                         format!("mirror_bones(): {key}=\"{v}\" is not a side such as \"_L\", \".R\" or \"left\"")
                     })?;
                     Ok((v.to_string(), s))
@@ -1555,6 +1555,7 @@ impl BoneDryEngine {
                             fps,
                             looped,
                             actuates,
+                            keyframes,
                             clip,
                             lint_cfg: lc,
                         } = self.finalize_val(input)
@@ -1573,6 +1574,7 @@ impl BoneDryEngine {
                             fps,
                             looped,
                             actuates,
+                            keyframes,
                             clip: Some(c),
                             lint_cfg: lc,
                         })

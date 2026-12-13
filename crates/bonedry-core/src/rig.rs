@@ -2,7 +2,7 @@ use crate::cloth::{ClothGarment3D, GroomCurves3D};
 use crate::gamedev::{EquippedProp3D, Socket3D};
 use crate::math::{Mat3, Quat, Transform, Vec3};
 use crate::mesh::TriMesh;
-use crate::side::{flip_side, Side};
+use crate::side::{side_and_flip, Side};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -557,7 +557,7 @@ impl RigGraph {
     /// contact excludes. Bones whose twin already exists are skipped.
     /// Returns `(bones on side from, bones created)`.
     pub fn mirror_bones(&mut self, from: Side) -> (usize, usize) {
-        let twin = |name: &str| match flip_side(name) {
+        let twin = |name: &str| match side_and_flip(name) {
             Some((s, n)) if s == from => Some(n),
             _ => None,
         };

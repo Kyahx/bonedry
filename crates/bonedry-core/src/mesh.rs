@@ -680,3 +680,28 @@ fn bonedry_rot_from_z(dir: Vec3) -> crate::math::Quat {
         crate::math::Quat::from_rotation_arc(Vec3::Z, dir)
     }
 }
+
+#[cfg(test)]
+mod morph_transform_tests {
+    use super::*;
+    use crate::math::Quat;
+
+    /// Known answer: a transformed target moves each point exactly as the transformed point would move.
+    #[test]
+    fn morph_deltas_follow_scale_and_rotation() {
+        let mut mesh = TriMesh::make_box("b", 1.0, 1.0, 1.0);
+        let d = Vec3::new(0.1, -0.2, 0.3);
+        mesh.morph_targets.push(MorphTarget { name: "t".into(), position_deltas: vec![d; mesh.positions.len()] });
+        let tf = Transform {
+            pos: Vec3::new(1.0, 2.0, 3.0),
+            rot: Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), std::f64::consts::FRAC_PI_2),
+            scale: Vec3::new(2.0, 3.0, 0.5),
+        };
+        let out = mesh.transformed(&tf);
+        for (i, &p) in mesh.positions.iter().enumerate() {
+            let want = tf.transform_point(p + d) - tf.transform_point(p);
+            let got = out.morph_targets[0].position_deltas[i];
+            assert!((got - want).length() < 1e-12, "vertex {i}: {got:?} vs {want:?}");
+        }
+    }
+}
