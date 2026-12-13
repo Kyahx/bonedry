@@ -1,11 +1,52 @@
 //! Inspection JSON telemetry and multi-format export dispatch for [`BoneDryEngine`].
 
 use crate::engine::{BoneDryEngine, LastTelemetry};
-use bonedry_core::{ExportArtifact, ExportContext, ExportContext2D, SceneDomain};
-use bonedry_render::{render_balance_telemetry_sheet_png, render_rig_telemetry_sheet_png};
+use bonedry_core::{
+    Clip, ExportArtifact, ExportContext, ExportContext2D, LintReport, RigGraph, SceneDomain,
+};
+use bonedry_render::{
+    render_balance_telemetry_sheet_png, render_contact_sheet_png, render_rig_telemetry_sheet_png,
+    ContactSheetConfig,
+};
 use std::path::{Path, PathBuf};
 
 impl BoneDryEngine {
+    /// A contact-sheet `.png` framed on [`BoneDryEngine::png_focus`]; `None` for other paths or no focus.
+    pub(crate) fn focused_png(
+        &self,
+        rig: &RigGraph,
+        clip: Option<&Clip>,
+        lint: Option<&LintReport>,
+        path: &Path,
+    ) -> Option<ExportArtifact> {
+        self.focused_png_with(self.png_focus.as_ref(), rig, clip, lint, path)
+    }
+
+    pub(crate) fn focused_png_with(
+        &self,
+        focus: Option<&(String, Option<f64>)>,
+        rig: &RigGraph,
+        clip: Option<&Clip>,
+        lint: Option<&LintReport>,
+        path: &Path,
+    ) -> Option<ExportArtifact> {
+        let (bone, radius) = focus?;
+        let p = path.to_string_lossy();
+        if !p.ends_with(".png") || p.ends_with(".telemetry.png") || p.ends_with(".spritesheet.png") {
+            return None;
+        }
+        let cfg = ContactSheetConfig {
+            focus_link: Some(bone.clone()),
+            focus_radius_m: *radius,
+            ..ContactSheetConfig::default()
+        };
+        Some(ExportArtifact {
+            path: path.to_path_buf(),
+            bytes: render_contact_sheet_png(rig, clip, lint, &cfg),
+            mime: "image/png".to_string(),
+        })
+    }
+
     pub fn export_paths(
         &mut self,
         paths: &[PathBuf],
@@ -68,6 +109,10 @@ impl BoneDryEngine {
                 Some(bd) if p.is_relative() => bd.join(p),
                 _ => p.clone(),
             };
+            if let Some(art) = self.focused_png(&rig, clip.as_deref(), lint.as_ref(), &full) {
+                all_arts.push(art);
+                continue;
+            }
             if full.to_string_lossy().ends_with(".telemetry.png") {
                 if let (Some(c), Some(tel)) = (clip.as_deref(), self.last_telemetry.as_ref()) {
                     let bytes = match tel {

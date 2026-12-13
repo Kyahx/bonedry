@@ -16,7 +16,7 @@ fn print_usage() {
             " — Headless Rigging, Kinematics & Procedural Animation Engine\n\
          Usage:\n\
          \tbonedry spec [--core | --2d | --gamedev | --robotics | --full | --gbnf]\n\
-         \tbonedry eval [--strict] [--deny-warnings] [--json] [--in <mesh.glb | ->] [-e <code>] [--out <path | -> ...] [--format <glb|png|mjcf|urdf|usda>] [script.bd | -]\n\
+         \tbonedry eval [--strict] [--deny-warnings] [--json] [--focus <bone>] [--focus-radius <m>] [--in <mesh.glb | ->] [-e <code>] [--out <path | -> ...] [--format <glb|png|mjcf|urdf|usda>] [script.bd | -]\n\
          \tbonedry watch [--strict] [--deny-warnings] [--interval <ms>] [--once] [--in <mesh.glb>] [--out <path> ...] <script.bd>\n\
          \tbonedry inspect [--in <mesh.glb | ->] [-e <code>] [script.bd | -]\n\
          \tbonedry addons\n\
@@ -180,6 +180,8 @@ fn main() {
             let mut outs: Vec<PathBuf> = Vec::new();
             let mut stream_stdout = false;
             let mut out_format = String::from("glb");
+            let mut focus: Option<String> = None;
+            let mut focus_radius: Option<f64> = None;
             let mut in_mesh: Option<String> = None;
             let mut inline_code: Option<String> = None;
             let mut script_path: Option<PathBuf> = None;
@@ -190,6 +192,28 @@ fn main() {
                     "--strict" => strict = true,
                     "--deny-warnings" => deny_warnings = true,
                     "--json" => {}
+                    "--focus" => {
+                        i += 1;
+                        if i >= args.len() {
+                            eprintln!("--focus requires a bone name");
+                            process::exit(1);
+                        }
+                        focus = Some(args[i].clone());
+                    }
+                    "--focus-radius" => {
+                        i += 1;
+                        if i >= args.len() {
+                            eprintln!("--focus-radius requires meters");
+                            process::exit(1);
+                        }
+                        focus_radius = match args[i].parse::<f64>() {
+                            Ok(r) if r.is_finite() && r > 0.0 => Some(r),
+                            _ => {
+                                eprintln!("--focus-radius requires a positive number of meters");
+                                process::exit(1);
+                            }
+                        };
+                    }
                     "--eval" | "-e" => {
                         i += 1;
                         if i >= args.len() {
@@ -234,6 +258,7 @@ fn main() {
 
             let mut engine = BoneDryEngine::new();
             engine.deny_warnings = deny_warnings;
+            engine.png_focus = focus.map(|b| (b, focus_radius));
 
             // Optional Forma/Hullyeah pipe input: `--in <path | ->` mounts binary `.glb` into VFS
             let mut stdin_consumed = false;

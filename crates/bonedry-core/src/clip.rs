@@ -22,6 +22,13 @@ pub struct JointTrack {
     pub values: Vec<f64>,
 }
 
+/// Per-frame weights of one morph target (`keyframe(morph=)`), aligned with `Clip::times`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MorphTrack {
+    pub target_name: String,
+    pub weights: Vec<f32>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Clip {
     pub name: String,
@@ -32,6 +39,9 @@ pub struct Clip {
     pub times: Vec<f64>,
     pub link_tracks: Vec<LinkTrack>,
     pub joint_tracks: Vec<JointTrack>,
+    /// Keyed morph target weights (`keyframe(morph=)`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub morph_tracks: Vec<MorphTrack>,
     #[serde(default)]
     pub cloth_tracks: Vec<ClothTrack3D>,
     /// Sampled per-frame guide-interpolated 3D groom curve CVs (`UsdGeomBasisCurves`).
@@ -62,6 +72,12 @@ pub struct Clip {
     pub facial: Option<FacialTrack>,
     pub max_loop_residual_m: f64,
     pub peak_joint_torques: Vec<(String, f64)>,
+    /// Largest overshoot (radians) per joint that a keyframe solve clamped to the joint's limits.
+    #[serde(default)]
+    pub joint_limit_exceedances: Vec<(String, f64)>,
+    /// Ease names a keyframe gave that are not `linear`, `cubic`, `smoothstep` or `sine` (eased as smoothstep).
+    #[serde(default)]
+    pub unknown_eases: Vec<String>,
 }
 
 impl Clip {
@@ -80,6 +96,7 @@ impl Clip {
             times,
             link_tracks: Vec::new(),
             joint_tracks: Vec::new(),
+            morph_tracks: Vec::new(),
             cloth_tracks: Vec::new(),
             groom_tracks: Vec::new(),
             is_stylized_stepped: false,
@@ -93,11 +110,90 @@ impl Clip {
             facial: None,
             max_loop_residual_m: 0.0,
             peak_joint_torques: Vec::new(),
+            joint_limit_exceedances: Vec::new(),
+            unknown_eases: Vec::new(),
         }
     }
 
     pub fn num_frames(&self) -> usize {
         self.times.len()
+    }
+
+    /// Per-frame weights of every morph target that `has_target` knows and this clip drives:
+    /// its keyed tracks, plus the `facial` channels (`blink_cycle`, `lip_sync`) routed to it by name.
+    /// Where both drive one target, the larger weight wins.
+    pub fn morph_weights_by_target(
+        &self,
+        has_target: impl Fn(&str) -> bool,
+    ) -> std::collections::BTreeMap<String, Vec<f32>> {
+        let nf = self.times.len();
+        let mut out: std::collections::BTreeMap<String, Vec<f32>> = std::collections::BTreeMap::new();
+        for tr in &self.morph_tracks {
+            if has_target(&tr.target_name) {
+                let mut w = tr.weights.clone();
+                w.resize(nf, 0.0);
+                out.insert(tr.target_name.clone(), w);
+            }
+        }
+        if let Some(fac) = &self.facial {
+            for ch in crate::gamedev::FACIAL_CHANNELS {
+                let src = fac.channel(ch);
+                for name in fac.shape_names(ch) {
+                    if !has_target(name) {
+                        continue;
+                    }
+                    let w = out.entry(name.to_string()).or_insert_with(|| vec![0.0; nf]);
+                    for (dst, &v) in w.iter_mut().zip(src.iter()) {
+                        *dst = dst.max(v);
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// `facial` channels whose morph target names `has_target` does not know: the glTF exporter
+    /// writes its stand-in targets for them, as before sculpted targets existed.
+    pub fn unrouted_facial_channels(&self, has_target: impl Fn(&str) -> bool) -> Vec<&'static str> {
+        let Some(fac) = self.facial.as_ref().filter(|f| !f.blink_weights.is_empty()) else {
+            return Vec::new();
+        };
+        crate::gamedev::FACIAL_CHANNELS
+            .into_iter()
+            .filter(|ch| !fac.shape_names(ch).iter().any(|n| has_target(n)))
+            .collect()
+    }
+
+    /// Weights of `mesh.morph_targets` (in order) at time `t`, linear between frames.
+    pub fn sample_morph_weights(&self, mesh: &crate::mesh::TriMesh, t: f64) -> Vec<f32> {
+        if mesh.morph_targets.is_empty() {
+            return Vec::new();
+        }
+        let wmap = self.morph_weights_by_target(|n| mesh.morph_targets.iter().any(|m| m.name == n));
+        if self.times.is_empty() || wmap.is_empty() {
+            return vec![0.0; mesh.morph_targets.len()];
+        }
+        let last = self.times.len() - 1;
+        let (i0, i1, a) = if t <= self.times[0] || last == 0 {
+            (0, 0, 0.0f32)
+        } else if t >= self.times[last] {
+            (last, last, 0.0f32)
+        } else {
+            let i = self.times.partition_point(|&tk| tk <= t).saturating_sub(1).min(last - 1);
+            let span = self.times[i + 1] - self.times[i];
+            let a = if span.abs() > 1e-12 { ((t - self.times[i]) / span).clamp(0.0, 1.0) } else { 0.0 };
+            (i, i + 1, a as f32)
+        };
+        mesh.morph_targets
+            .iter()
+            .map(|mt| {
+                wmap.get(&mt.name).map_or(0.0, |w| {
+                    let w0 = w.get(i0).copied().unwrap_or(0.0);
+                    let w1 = w.get(i1).copied().unwrap_or(w0);
+                    w0 + (w1 - w0) * a
+                })
+            })
+            .collect()
     }
 
     /// Return this clip plus any additional clips bundled via `pack_clips([...])`.

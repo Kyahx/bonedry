@@ -530,6 +530,7 @@ fn fuzz_swept_ccd_against_dense_substep_ground_truth() {
                 },
             ],
             joint_tracks: Vec::new(),
+            morph_tracks: Vec::new(),
             cloth_tracks: Vec::new(),
             groom_tracks: Vec::new(),
             is_stylized_stepped: false,
@@ -543,6 +544,8 @@ fn fuzz_swept_ccd_against_dense_substep_ground_truth() {
             facial: None,
             max_loop_residual_m: 0.0,
             peak_joint_torques: Vec::new(),
+            joint_limit_exceedances: Vec::new(),
+            unknown_eases: Vec::new(),
         };
 
         let rep = check_swept_collisions(&rig, &clip, 1e-4);

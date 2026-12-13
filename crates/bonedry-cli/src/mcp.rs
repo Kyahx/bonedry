@@ -62,10 +62,17 @@ pub fn run_stdio_mcp() -> Result<(), String> {
     Ok(())
 }
 
-const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"eval","description":"Evaluate 3D or 2D BoneDry-Pipe rigging/physics/kinematics/RL script transactionally (optional fused out=[.glb,.png,.telemetry.png,.spritesheet.png,.svg,.anim.svg,.bd2d.json,.spine.json,.godot2d.tscn,.unity2d.json,.puffer.py,.puffer2d.py,.mjcf,.urdf,.usda,.ue.glb,.godot.glb,.godot.tscn,.unity.glb]).","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"strict":{"type":"boolean","default":true},"deny_warnings":{"type":"boolean","default":false},"out":{"type":"array","items":{"type":"string"}}},"required":["code"]}},{"name":"inspect","description":"Read current rig links, exact mass/inertia, joints, closed loops, clips, checkpoints, and enabled addons.","inputSchema":{"type":"object","properties":{}}},{"name":"tx","description":"Instant O(1) CoW transactional state control.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"]}},{"name":"export","description":"Export active rig and clip to .glb, .png, .telemetry.png, .puffer.py, .mjcf, .urdf, .usda, .ue.glb, .godot.glb, .godot.tscn, .godot2d.tscn, .unity.glb, .unity2d.json, or .spine.json. Accepts out=[...], paths=[...], or path=\"...\".","inputSchema":{"type":"object","properties":{"out":{"type":"array","items":{"type":"string"}},"paths":{"type":"array","items":{"type":"string"}},"path":{"type":"string"}}}}]}"#;
+const TOOLS_LIST_JSON: &str = r#"{"tools":[{"name":"eval","description":"Evaluate 3D or 2D BoneDry-Pipe rigging/physics/kinematics/RL script transactionally (optional fused out=[.glb,.png,.telemetry.png,.spritesheet.png,.svg,.anim.svg,.bd2d.json,.spine.json,.godot2d.tscn,.unity2d.json,.puffer.py,.puffer2d.py,.mjcf,.urdf,.usda,.ue.glb,.godot.glb,.godot.tscn,.unity.glb]).","inputSchema":{"type":"object","properties":{"code":{"type":"string"},"strict":{"type":"boolean","default":true},"deny_warnings":{"type":"boolean","default":false},"out":{"type":"array","items":{"type":"string"}},"focus":{"type":"string","description":"Frame contact-sheet .png outputs on this bone and its children"},"focus_radius":{"type":"number","description":"Framing radius in meters for focus"}},"required":["code"]}},{"name":"inspect","description":"Read current rig links, exact mass/inertia, joints, closed loops, clips, checkpoints, and enabled addons.","inputSchema":{"type":"object","properties":{}}},{"name":"tx","description":"Instant O(1) CoW transactional state control.","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["checkpoint","rollback","undo","reset"]},"tag":{"type":"string"}},"required":["action"]}},{"name":"export","description":"Export active rig and clip to .glb, .png, .telemetry.png, .puffer.py, .mjcf, .urdf, .usda, .ue.glb, .godot.glb, .godot.tscn, .godot2d.tscn, .unity.glb, .unity2d.json, or .spine.json. Accepts out=[...], paths=[...], or path=\"...\".","inputSchema":{"type":"object","properties":{"out":{"type":"array","items":{"type":"string"}},"paths":{"type":"array","items":{"type":"string"}},"path":{"type":"string"},"focus":{"type":"string","description":"Frame contact-sheet .png outputs on this bone and its children"},"focus_radius":{"type":"number","description":"Framing radius in meters for focus"}}}}]}"#;
 
 pub fn tools_list_schema() -> Value {
     serde_json::from_str(TOOLS_LIST_JSON).expect("valid static MCP tools schema")
+}
+
+/// `focus` / `focus_radius` tool arguments as [`BoneDryEngine::png_focus`].
+fn mcp_focus(args: &Value) -> Option<(String, Option<f64>)> {
+    args["focus"]
+        .as_str()
+        .map(|b| (b.to_string(), args["focus_radius"].as_f64()))
 }
 
 pub fn handle_tool_call(engine: &mut BoneDryEngine, params: &Value) -> Result<Value, String> {
@@ -85,8 +92,10 @@ pub fn handle_tool_call(engine: &mut BoneDryEngine, params: &Value) -> Result<Va
                         .collect()
                 })
                 .unwrap_or_default();
+            let prev_focus = std::mem::replace(&mut engine.png_focus, mcp_focus(args));
             let res = engine.eval_script(code, strict, &outs, None);
             engine.deny_warnings = prev_deny;
+            engine.png_focus = prev_focus;
             let out = res?;
             serde_json::to_value(out).map_err(|e| e.to_string())
         }
@@ -134,7 +143,10 @@ pub fn handle_tool_call(engine: &mut BoneDryEngine, params: &Value) -> Result<Va
             if outs.is_empty() {
                 return Err("export requires 'out', 'paths', or 'path'".into());
             }
-            let paths = engine.export_paths(&outs, None)?;
+            let prev_focus = std::mem::replace(&mut engine.png_focus, mcp_focus(args));
+            let res = engine.export_paths(&outs, None);
+            engine.png_focus = prev_focus;
+            let paths = res?;
             Ok(json!({ "exported": paths }))
         }
         other => Err(format!("unknown tool '{other}'")),

@@ -197,4 +197,40 @@ pub struct FacialTrack {
     /// Per-frame discrete viseme label (`"rest"`, `"A"`, `"E"`, `"I"`, `"O"`, `"U"`, `"M"`, `"F"`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub visemes: Vec<String>,
+    /// `shapes=` of `blink_cycle`/`lip_sync`: `(channel, morph target)` pairs. A channel
+    /// (`blink`, `jaw_open`, `smile`) with no pair drives the morph target of its own name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<(String, String)>,
+}
+
+/// Weight channels of [`FacialTrack`] in 3D, by their default morph target names.
+pub const FACIAL_CHANNELS: [&str; 3] = ["blink", "jaw_open", "smile"];
+
+impl FacialTrack {
+    /// Per-frame weights of a [`FACIAL_CHANNELS`] channel (empty for an unknown name).
+    #[must_use]
+    pub fn channel(&self, channel: &str) -> &[f32] {
+        match channel {
+            "blink" => &self.blink_weights,
+            "jaw_open" => &self.jaw_open,
+            "smile" => &self.mouth_smile,
+            _ => &[],
+        }
+    }
+
+    /// Morph target names `channel` drives: its `shapes` entries, else the channel name itself.
+    #[must_use]
+    pub fn shape_names<'a>(&'a self, channel: &'a str) -> Vec<&'a str> {
+        let mapped: Vec<&str> = self
+            .shapes
+            .iter()
+            .filter(|(c, _)| c == channel)
+            .map(|(_, t)| t.as_str())
+            .collect();
+        if mapped.is_empty() {
+            vec![channel]
+        } else {
+            mapped
+        }
+    }
 }

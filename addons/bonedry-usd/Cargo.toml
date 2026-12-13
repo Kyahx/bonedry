@@ -7,3 +7,4 @@ license.workspace = true
 [dependencies]
 bonedry-core = { workspace = true }
 serde = { workspace = true }
+serde_json = { workspace = true }

@@ -1,13 +1,15 @@
 use crate::coords::{z_up_to_gltf_quat, z_up_to_gltf_transform, z_up_to_gltf_vec3};
 use bonedry_core::{
-    Clip, ExportArtifact, ExportContext, ExporterAddon, Quat, RigGraph, Vec3,
+    AlphaMode, Clip, ExportArtifact, ExportContext, ExporterAddon, MaterialPbr, Quat, RigGraph,
+    TextureImage, TextureSampler, TriMesh, Vec3,
 };
 use serde_json::{json, Value};
+use std::ops::Range;
 
-struct BinBuilder {
-    data: Vec<u8>,
-    buffer_views: Vec<Value>,
-    accessors: Vec<Value>,
+pub(super) struct BinBuilder {
+    pub(super) data: Vec<u8>,
+    pub(super) buffer_views: Vec<Value>,
+    pub(super) accessors: Vec<Value>,
 }
 
 impl BinBuilder {
@@ -91,7 +93,11 @@ impl BinBuilder {
         acc_idx
     }
 
-    fn push_vec4_f32(&mut self, vals: &[[f32; 4]], target: Option<u32>) -> usize {
+    pub(super) fn push_float_vectors<const N: usize>(
+        &mut self,
+        vals: &[[f32; N]],
+        target: Option<u32>,
+    ) -> usize {
         self.align4();
         let byte_offset = self.data.len();
         for v in vals {
@@ -115,12 +121,12 @@ impl BinBuilder {
             "bufferView": bv_idx,
             "componentType": 5126,
             "count": vals.len(),
-            "type": "VEC4"
+            "type": format!("VEC{N}")
         }));
         acc_idx
     }
 
-    fn push_vec4_u16(&mut self, vals: &[[u16; 4]], target: Option<u32>) -> usize {
+    pub(super) fn push_vec4_u16(&mut self, vals: &[[u16; 4]], target: Option<u32>) -> usize {
         self.align4();
         let byte_offset = self.data.len();
         for v in vals {
@@ -149,7 +155,7 @@ impl BinBuilder {
         acc_idx
     }
 
-    fn push_mat4_f32(&mut self, mats: &[[f32; 16]]) -> usize {
+    pub(super) fn push_mat4_f32(&mut self, mats: &[[f32; 16]]) -> usize {
         self.align4();
         let byte_offset = self.data.len();
         for m in mats {
@@ -172,6 +178,19 @@ impl BinBuilder {
             "type": "MAT4"
         }));
         acc_idx
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) -> usize {
+        self.align4();
+        let byte_offset = self.data.len();
+        self.data.extend_from_slice(bytes);
+        let bv_idx = self.buffer_views.len();
+        self.buffer_views.push(json!({
+            "buffer": 0,
+            "byteOffset": byte_offset,
+            "byteLength": bytes.len()
+        }));
+        bv_idx
     }
 
     fn push_indices_u32(&mut self, tris: &[[u32; 3]]) -> usize {
@@ -201,6 +220,356 @@ impl BinBuilder {
     }
 }
 
+/// One morph target slot of an exported mesh, in `primitive.targets` order.
+enum MorphSlot {
+    /// A sculpted `morph_target()`.
+    Sculpted(String),
+    /// Upstream's stand-in facial target for a `blink_cycle`/`lip_sync` channel no sculpted target takes.
+    StandIn(&'static str),
+}
+
+/// Stand-in facial target offset (glTF Y-up meters, every vertex), as upstream writes it.
+fn stand_in_delta(channel: &str) -> [f32; 3] {
+    match channel {
+        "blink" => [0.0, -0.004, 0.0],
+        "jaw_open" => [0.0, -0.012, 0.004],
+        _ => [0.006, 0.004, 0.002],
+    }
+}
+
+/// Write the morph targets `slots` of `mesh` onto every primitive of `mesh_json`, with `weights`
+/// (all 0) and `extras.targetNames`. glTF 2.0 3.7.2.2: all primitives of a mesh MUST have the same
+/// number of targets in the same order. `ranges[i]` are the mesh vertices primitive `i` holds (as
+/// `mesh_primitives` returns them); primitives with the same vertices share target accessors.
+fn attach_morph_targets(
+    bin: &mut BinBuilder,
+    mesh_json: &mut Value,
+    mesh: &TriMesh,
+    ranges: &[Range<usize>],
+    slots: &[MorphSlot],
+) {
+    let mut written: Vec<(Range<usize>, Value)> = Vec::new();
+    for range in ranges {
+        if written.iter().any(|(r, _)| r == range) {
+            continue;
+        }
+        let mut targets_json: Vec<Value> = Vec::with_capacity(slots.len());
+        for slot in slots {
+            let data: Vec<[f32; 3]> = match slot {
+                MorphSlot::Sculpted(name) => {
+                    let mt = mesh.morph_targets.iter().find(|m| &m.name == name);
+                    range
+                        .clone()
+                        .map(|vi| {
+                            let d = mt.and_then(|m| m.position_deltas.get(vi).copied()).unwrap_or(Vec3::ZERO);
+                            z_up_to_gltf_vec3(d).to_f32_array()
+                        })
+                        .collect()
+                }
+                MorphSlot::StandIn(ch) => vec![stand_in_delta(ch); range.len()],
+            };
+            // POSITION accessors of morph targets MUST have min/max (glTF 2.0 3.7.2.2)
+            let acc = bin.push_vec3_f32(&data, Some(34962), true);
+            targets_json.push(json!({ "POSITION": acc }));
+        }
+        written.push((range.clone(), json!(targets_json)));
+    }
+    let names: Vec<&str> = slots
+        .iter()
+        .map(|slot| match slot {
+            MorphSlot::Sculpted(n) => n.as_str(),
+            MorphSlot::StandIn(ch) => ch,
+        })
+        .collect();
+    if let Some(prims) = mesh_json["primitives"].as_array_mut() {
+        for (prim, range) in prims.iter_mut().zip(ranges) {
+            if let Some((_, targets)) = written.iter().find(|(r, _)| r == range) {
+                prim["targets"] = targets.clone();
+            }
+        }
+    }
+    mesh_json["weights"] = json!(vec![0.0f32; slots.len()]);
+    mesh_json["extras"] = json!({ "targetNames": names });
+}
+
+fn add_surface_attributes(
+    bin: &mut BinBuilder,
+    mesh: &TriMesh,
+    attributes: &mut Value,
+) -> Result<(), String> {
+    for (semantic, count) in [
+        ("TEXCOORD_0", mesh.texcoords.len()),
+        ("TANGENT", mesh.tangents.len()),
+        ("COLOR_0", mesh.colors.len()),
+    ] {
+        if count != 0 && count != mesh.positions.len() {
+            return Err(format!(
+                "mesh '{}' {semantic} count differs from POSITION",
+                mesh.name
+            ));
+        }
+    }
+    if !mesh.texcoords.is_empty() {
+        attributes["TEXCOORD_0"] = json!(bin.push_float_vectors(&mesh.texcoords, Some(34962)));
+    }
+    if !mesh.tangents.is_empty() {
+        let tangents: Vec<_> = mesh
+            .tangents
+            .iter()
+            .map(|&[x, y, z, w]| [x, z, -y, w])
+            .collect();
+        attributes["TANGENT"] = json!(bin.push_float_vectors(&tangents, Some(34962)));
+    }
+    if !mesh.colors.is_empty() {
+        attributes["COLOR_0"] = json!(bin.push_float_vectors(&mesh.colors, Some(34962)));
+    }
+    Ok(())
+}
+
+/// glTF materials with their embedded images, textures and samplers. Equal images,
+/// textures and samplers are written once, in first-use order.
+#[derive(Default)]
+struct MaterialTable<'a> {
+    materials: Vec<Value>,
+    images: Vec<&'a TextureImage>,
+    image_views: Vec<usize>,
+    samplers: Vec<TextureSampler>,
+    textures: Vec<(usize, Option<usize>)>,
+}
+
+impl<'a> MaterialTable<'a> {
+    /// Add `mat`. Textures are bound only when the primitive has TEXCOORD_0 (`has_texcoords`),
+    /// as glTF requires the texture coordinates a material samples.
+    fn push(&mut self, bin: &mut BinBuilder, mat: &'a MaterialPbr, has_texcoords: bool) -> usize {
+        let mut bind = |bin: &mut BinBuilder, image: &'a Option<TextureImage>| {
+            let image = image.as_ref().filter(|i| has_texcoords && i.tex_coord == 0)?;
+            Some(json!({ "index": self.texture(bin, image) }))
+        };
+        let base_color = bind(bin, &mat.base_color_texture);
+        let metallic_roughness = bind(bin, &mat.metallic_roughness_texture);
+        let normal = bind(bin, &mat.normal_texture);
+        let occlusion = bind(bin, &mat.occlusion_texture);
+
+        let mut pbr = json!({
+            "baseColorFactor": mat.base_color,
+            "metallicFactor": mat.metallic,
+            "roughnessFactor": mat.roughness
+        });
+        if let Some(info) = base_color {
+            pbr["baseColorTexture"] = info;
+        }
+        if let Some(info) = metallic_roughness {
+            pbr["metallicRoughnessTexture"] = info;
+        }
+        let mut material = json!({ "name": mat.name, "pbrMetallicRoughness": pbr });
+        if let Some(info) = normal {
+            material["normalTexture"] = info;
+        }
+        if let Some(info) = occlusion {
+            material["occlusionTexture"] = info;
+        }
+        match mat.alpha_mode {
+            AlphaMode::Opaque => {}
+            AlphaMode::Mask => {
+                material["alphaMode"] = json!("MASK");
+                if let Some(cutoff) = mat.alpha_cutoff {
+                    material["alphaCutoff"] = json!(cutoff);
+                }
+            }
+            AlphaMode::Blend => material["alphaMode"] = json!("BLEND"),
+        }
+        if mat.double_sided {
+            material["doubleSided"] = json!(true);
+        }
+        self.push_json(material)
+    }
+
+    fn push_json(&mut self, material: Value) -> usize {
+        self.materials.push(material);
+        self.materials.len() - 1
+    }
+
+    fn texture(&mut self, bin: &mut BinBuilder, image: &'a TextureImage) -> usize {
+        let source = match self
+            .images
+            .iter()
+            .position(|i| i.mime_type == image.mime_type && i.bytes == image.bytes)
+        {
+            Some(index) => index,
+            None => {
+                self.image_views.push(bin.push_bytes(&image.bytes));
+                self.images.push(image);
+                self.images.len() - 1
+            }
+        };
+        let sampler = (image.sampler != TextureSampler::default()).then(|| {
+            self.samplers
+                .iter()
+                .position(|s| *s == image.sampler)
+                .unwrap_or_else(|| {
+                    self.samplers.push(image.sampler);
+                    self.samplers.len() - 1
+                })
+        });
+        let key = (source, sampler);
+        self.textures.iter().position(|t| *t == key).unwrap_or_else(|| {
+            self.textures.push(key);
+            self.textures.len() - 1
+        })
+    }
+
+    fn write_into(self, gltf: &mut Value) {
+        gltf["materials"] = json!(self.materials);
+        if self.textures.is_empty() {
+            return;
+        }
+        gltf["images"] = self
+            .images
+            .iter()
+            .zip(&self.image_views)
+            .map(|(image, view)| json!({ "bufferView": view, "mimeType": image.mime_type }))
+            .collect();
+        gltf["textures"] = self
+            .textures
+            .iter()
+            .map(|&(source, sampler)| match sampler {
+                Some(sampler) => json!({ "sampler": sampler, "source": source }),
+                None => json!({ "source": source }),
+            })
+            .collect();
+        if !self.samplers.is_empty() {
+            gltf["samplers"] = self
+                .samplers
+                .iter()
+                .map(|s| {
+                    let mut sampler = json!({ "wrapS": s.wrap_s, "wrapT": s.wrap_t });
+                    if let Some(filter) = s.mag_filter {
+                        sampler["magFilter"] = json!(filter);
+                    }
+                    if let Some(filter) = s.min_filter {
+                        sampler["minFilter"] = json!(filter);
+                    }
+                    sampler
+                })
+                .collect();
+        }
+    }
+}
+
+/// POSITION, NORMAL, surface attributes and optional skin influences of `mesh`.
+fn push_vertex_attributes(
+    bin: &mut BinBuilder,
+    mesh: &TriMesh,
+    skin: Option<(&[[u16; 4]], &[[f32; 4]])>,
+) -> Result<Value, String> {
+    let pos_data: Vec<[f32; 3]> = mesh
+        .positions
+        .iter()
+        .map(|&p| z_up_to_gltf_vec3(p).to_f32_array())
+        .collect();
+    let nrm_data: Vec<[f32; 3]> = mesh
+        .normals
+        .iter()
+        .map(|&n| z_up_to_gltf_vec3(n).normalize_or_zero().to_f32_array())
+        .collect();
+    let mut attributes = json!({
+        "POSITION": bin.push_vec3_f32(&pos_data, Some(34962), true),
+        "NORMAL": bin.push_vec3_f32(&nrm_data, Some(34962), false)
+    });
+    if let Some((joints, weights)) = skin {
+        attributes["JOINTS_0"] = json!(bin.push_vec4_u16(joints, Some(34962)));
+        attributes["WEIGHTS_0"] = json!(bin.push_float_vectors(weights, Some(34962)));
+    }
+    add_surface_attributes(bin, mesh, &mut attributes)?;
+    Ok(attributes)
+}
+
+/// Vertices `range` of `mesh` and the triangles `triangles`, rebased to the range.
+fn mesh_part(mesh: &TriMesh, range: Range<usize>, triangles: &[[u32; 3]]) -> TriMesh {
+    let slice = |len: usize| if len == 0 { 0..0 } else { range.clone() };
+    let base = range.start as u32;
+    TriMesh {
+        name: mesh.name.clone(),
+        positions: mesh.positions[range.clone()].to_vec(),
+        normals: mesh.normals[slice(mesh.normals.len())].to_vec(),
+        indices: triangles.iter().map(|t| t.map(|i| i - base)).collect(),
+        material: mesh.material.clone(),
+        morph_targets: Vec::new(),
+        texcoords: mesh.texcoords[slice(mesh.texcoords.len())].to_vec(),
+        tangents: mesh.tangents[slice(mesh.tangents.len())].to_vec(),
+        colors: mesh.colors[slice(mesh.colors.len())].to_vec(),
+        material_groups: Vec::new(),
+    }
+}
+
+/// Primitives of `mesh`: one, or one per material group. Groups must cover the triangles in
+/// order. When the groups use disjoint vertex ranges (as imported primitives do), each
+/// primitive gets its own vertices; otherwise all primitives share one vertex set. Also returns
+/// the mesh vertices each primitive holds, for its morph targets.
+fn mesh_primitives<'a>(
+    bin: &mut BinBuilder,
+    materials: &mut MaterialTable<'a>,
+    mesh: &'a TriMesh,
+    skin: Option<(&[[u16; 4]], &[[f32; 4]])>,
+) -> Result<(Value, Vec<Range<usize>>), String> {
+    let textured = !mesh.texcoords.is_empty();
+    if mesh.material_groups.is_empty() {
+        let attributes = push_vertex_attributes(bin, mesh, skin)?;
+        let indices = bin.push_indices_u32(&mesh.indices);
+        let material = materials.push(bin, &mesh.material, textured);
+        let primitives = json!([{ "attributes": attributes, "indices": indices, "material": material }]);
+        return Ok((primitives, vec![0..mesh.positions.len()]));
+    }
+    let invalid = || format!("mesh '{}' material groups must cover its triangles in order", mesh.name);
+    let mut groups = Vec::with_capacity(mesh.material_groups.len());
+    let mut next = 0;
+    for group in &mesh.material_groups {
+        let triangles = mesh
+            .indices
+            .get(group.triangles.clone())
+            .filter(|t| group.triangles.start == next && !t.is_empty())
+            .ok_or_else(invalid)?;
+        next = group.triangles.end;
+        let corners = triangles.iter().flatten().map(|&i| i as usize);
+        let lo = corners.clone().min().unwrap_or(0);
+        let hi = corners.max().map_or(0, |i| i + 1);
+        groups.push((group, triangles, lo..hi));
+    }
+    if next != mesh.indices.len() {
+        return Err(invalid());
+    }
+    let disjoint = groups.windows(2).all(|w| w[0].2.end <= w[1].2.start);
+    let shared = if disjoint {
+        None
+    } else {
+        Some(push_vertex_attributes(bin, mesh, skin)?)
+    };
+    let mut primitives = Vec::with_capacity(groups.len());
+    let mut ranges = Vec::with_capacity(groups.len());
+    for (group, triangles, range) in groups {
+        let (attributes, indices) = match &shared {
+            Some(attributes) => (attributes.clone(), bin.push_indices_u32(triangles)),
+            None => {
+                let part = mesh_part(mesh, range.clone(), triangles);
+                let skin = match skin {
+                    Some((j, w)) => Some(
+                        j.get(range.clone())
+                            .zip(w.get(range.clone()))
+                            .ok_or_else(|| format!("mesh '{}' skin count differs from POSITION", mesh.name))?,
+                    ),
+                    None => None,
+                };
+                let attributes = push_vertex_attributes(bin, &part, skin)?;
+                (attributes, bin.push_indices_u32(&part.indices))
+            }
+        };
+        let material = materials.push(bin, &group.material, textured);
+        primitives.push(json!({ "attributes": attributes, "indices": indices, "material": material }));
+        ranges.push(if shared.is_some() { 0..mesh.positions.len() } else { range });
+    }
+    Ok((json!(primitives), ranges))
+}
+
 /// Export `rig` + optional baked `clip` to a self-contained glTF 2.0 `.glb` binary.
 /// Automatically converts Z-up -> glTF RH Y-up and enforces quaternion hemisphere continuity.
 /// Link nodes are flat (world rest TRS under the root) with `bonedry_parent` extras.
@@ -218,7 +587,7 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
     let mut bin = BinBuilder::new();
     let mut nodes: Vec<Value> = Vec::new();
     let mut meshes: Vec<Value> = Vec::new();
-    let mut materials: Vec<Value> = Vec::new();
+    let mut materials = MaterialTable::default();
     let mut root_children: Vec<usize> = Vec::new();
 
     // Node 0: assembly root
@@ -228,6 +597,30 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
     }));
 
     let mut link_node_idx: Vec<usize> = Vec::with_capacity(rig.links.len());
+
+    // Sculpted morph targets (`morph_target()`). With none, facial channels export exactly as upstream.
+    let has_target = |n: &str| {
+        rig.skinned_meshes
+            .iter()
+            .any(|sm| sm.mesh.morph_targets.iter().any(|m| m.name == n))
+    };
+    let any_sculpted = rig.skinned_meshes.iter().any(|sm| !sm.mesh.morph_targets.is_empty());
+    // Facial channels no sculpted target takes keep upstream's stand-in targets, decided for all clips
+    // up front so every clip's weights match the target count.
+    let stand_in: Vec<&'static str> = if any_sculpted {
+        let unrouted: Vec<&'static str> = clip
+            .map(|c| c.all_clips().into_iter().flat_map(|cc| cc.unrouted_facial_channels(has_target)).collect())
+            .unwrap_or_default();
+        bonedry_core::FACIAL_CHANNELS.into_iter().filter(|ch| unrouted.contains(ch)).collect()
+    } else {
+        Vec::new()
+    };
+    // Stand-in host as upstream: the head link's mesh, else the first skinned mesh
+    let stand_in_head = rig.link_id("head").filter(|h| rig.links[h.0].mesh.is_some());
+    // (node index, target slots) of every mesh node that carries morph targets in the sculpted path
+    let mut morph_nodes: Vec<(usize, Vec<MorphSlot>)> = Vec::new();
+
+    // Link nodes are exported flat (world rest TRS under the root), so record each link's
     // Flat export: link nodes sit at world rest TRS under the root, so record each link's
     // kinematic-tree parent as metadata for external graders that need to pose the skeleton.
     let mut tree_parent: Vec<Option<usize>> = vec![None; rig.links.len()];
@@ -292,42 +685,15 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
         }
 
         if let Some(ref mesh) = link.mesh {
-            let pos_data: Vec<[f32; 3]> = mesh
-                .positions
-                .iter()
-                .map(|&p| z_up_to_gltf_vec3(p).to_f32_array())
-                .collect();
-            let nrm_data: Vec<[f32; 3]> = mesh
-                .normals
-                .iter()
-                .map(|&n| z_up_to_gltf_vec3(n).normalize_or_zero().to_f32_array())
-                .collect();
-            let pos_acc = bin.push_vec3_f32(&pos_data, Some(34962), true);
-            let nrm_acc = bin.push_vec3_f32(&nrm_data, Some(34962), false);
-            let idx_acc = bin.push_indices_u32(&mesh.indices);
-
-            let mat_idx = materials.len();
-            materials.push(json!({
-                "name": mesh.material.name,
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": mesh.material.base_color,
-                    "metallicFactor": mesh.material.metallic,
-                    "roughnessFactor": mesh.material.roughness
-                }
-            }));
-
             let mesh_idx = meshes.len();
-            meshes.push(json!({
-                "name": mesh.name,
-                "primitives": [{
-                    "attributes": {
-                        "POSITION": pos_acc,
-                        "NORMAL": nrm_acc
-                    },
-                    "indices": idx_acc,
-                    "material": mat_idx
-                }]
-            }));
+            let (primitives, ranges) = mesh_primitives(&mut bin, &mut materials, mesh, None)?;
+            let mut mesh_json = json!({ "name": mesh.name, "primitives": primitives });
+            if !stand_in.is_empty() && stand_in_head.is_some_and(|h| h.0 == li) && !mesh.positions.is_empty() {
+                let slots: Vec<MorphSlot> = stand_in.iter().map(|ch| MorphSlot::StandIn(ch)).collect();
+                attach_morph_targets(&mut bin, &mut mesh_json, mesh, &ranges, &slots);
+                morph_nodes.push((nodes.len(), slots));
+            }
+            meshes.push(mesh_json);
             node["mesh"] = json!(mesh_idx);
         }
 
@@ -360,13 +726,12 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
                 let idx_acc = bin.push_indices_u32(&hull.indices);
 
                 let hull_mesh_idx = meshes.len();
+                let mut attributes = json!({ "POSITION": pos_acc, "NORMAL": nrm_acc });
+                add_surface_attributes(&mut bin, hull, &mut attributes)?;
                 meshes.push(json!({
                     "name": h_name,
                     "primitives": [{
-                        "attributes": {
-                            "POSITION": pos_acc,
-                            "NORMAL": nrm_acc
-                        },
+                        "attributes": attributes,
                         "indices": idx_acc
                     }]
                 }));
@@ -397,49 +762,27 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
 
     // Milestone 2: Export glTF 2.0 `skins` (`JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`)
     let mut skins: Vec<Value> = Vec::new();
-    for sm in &rig.skinned_meshes {
-        let pos_data: Vec<[f32; 3]> = sm
-            .mesh
-            .positions
-            .iter()
-            .map(|&p| z_up_to_gltf_vec3(p).to_f32_array())
-            .collect();
-        let nrm_data: Vec<[f32; 3]> = sm
-            .mesh
-            .normals
-            .iter()
-            .map(|&n| z_up_to_gltf_vec3(n).normalize_or_zero().to_f32_array())
-            .collect();
-        let pos_acc = bin.push_vec3_f32(&pos_data, Some(34962), true);
-        let nrm_acc = bin.push_vec3_f32(&nrm_data, Some(34962), false);
-        let jnt_acc = bin.push_vec4_u16(&sm.joints, Some(34962));
-        let wgt_acc = bin.push_vec4_f32(&sm.weights, Some(34962));
-        let idx_acc = bin.push_indices_u32(&sm.mesh.indices);
-
-        let mat_idx = materials.len();
-        materials.push(json!({
-            "name": sm.mesh.material.name,
-            "pbrMetallicRoughness": {
-                "baseColorFactor": sm.mesh.material.base_color,
-                "metallicFactor": sm.mesh.material.metallic,
-                "roughnessFactor": sm.mesh.material.roughness
-            }
-        }));
-
+    for (smi, sm) in rig.skinned_meshes.iter().enumerate() {
         let mesh_idx = meshes.len();
-        meshes.push(json!({
-            "name": sm.name,
-            "primitives": [{
-                "attributes": {
-                    "POSITION": pos_acc,
-                    "NORMAL": nrm_acc,
-                    "JOINTS_0": jnt_acc,
-                    "WEIGHTS_0": wgt_acc
-                },
-                "indices": idx_acc,
-                "material": mat_idx
-            }]
-        }));
+        let skin = Some((sm.joints.as_slice(), sm.weights.as_slice()));
+        let (primitives, ranges) = mesh_primitives(&mut bin, &mut materials, &sm.mesh, skin)?;
+        let mut mesh_json = json!({ "name": sm.name, "primitives": primitives });
+        let mut slots: Vec<MorphSlot> = sm
+            .mesh
+            .morph_targets
+            .iter()
+            .map(|mt| MorphSlot::Sculpted(mt.name.clone()))
+            .collect();
+        if smi == 0 && stand_in_head.is_none() && !sm.mesh.positions.is_empty() {
+            slots.extend(stand_in.iter().map(|ch| MorphSlot::StandIn(ch)));
+        }
+        let morph_slots = if slots.is_empty() {
+            None
+        } else {
+            attach_morph_targets(&mut bin, &mut mesh_json, &sm.mesh, &ranges, &slots);
+            Some(slots)
+        };
+        meshes.push(mesh_json);
 
         // Build column-major glTF Y-up inverseBindMatrices (MAT4)
         let mut ibms: Vec<[f32; 16]> = Vec::with_capacity(sm.inverse_bind_transforms.len());
@@ -474,6 +817,9 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
             "mesh": mesh_idx,
             "skin": skin_idx
         }));
+        if let Some(slots) = morph_slots {
+            morph_nodes.push((sm_node_idx, slots));
+        }
         root_children.push(sm_node_idx);
     }
 
@@ -499,8 +845,7 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
         let nrm_acc = bin.push_vec3_f32(&nrm_data, Some(34962), false);
         let idx_acc = bin.push_indices_u32(&cloth.triangles);
 
-        let mat_idx = materials.len();
-        materials.push(json!({
+        let mat_idx = materials.push_json(json!({
             "name": format!("{}_mat", cloth.name),
             "doubleSided": true,
             "pbrMetallicRoughness": {
@@ -609,39 +954,9 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
         let Some(&p_node) = link_node_idx.get(prop.parent.0) else {
             continue;
         };
-        let pos_data: Vec<[f32; 3]> = prop
-            .mesh
-            .positions
-            .iter()
-            .map(|&p| z_up_to_gltf_vec3(p).to_f32_array())
-            .collect();
-        let nrm_data: Vec<[f32; 3]> = prop
-            .mesh
-            .normals
-            .iter()
-            .map(|&n| z_up_to_gltf_vec3(n).normalize_or_zero().to_f32_array())
-            .collect();
-        let pos_acc = bin.push_vec3_f32(&pos_data, Some(34962), true);
-        let nrm_acc = bin.push_vec3_f32(&nrm_data, Some(34962), false);
-        let idx_acc = bin.push_indices_u32(&prop.mesh.indices);
-        let mat_idx = materials.len();
-        materials.push(json!({
-            "name": prop.mesh.material.name,
-            "pbrMetallicRoughness": {
-                "baseColorFactor": prop.mesh.material.base_color,
-                "metallicFactor": prop.mesh.material.metallic,
-                "roughnessFactor": prop.mesh.material.roughness
-            }
-        }));
         let mesh_idx = meshes.len();
-        meshes.push(json!({
-            "name": prop.name,
-            "primitives": [{
-                "attributes": { "POSITION": pos_acc, "NORMAL": nrm_acc },
-                "indices": idx_acc,
-                "material": mat_idx
-            }]
-        }));
+        let (primitives, _) = mesh_primitives(&mut bin, &mut materials, &prop.mesh, None)?;
+        meshes.push(json!({ "name": prop.name, "primitives": primitives }));
         let t_y = z_up_to_gltf_vec3(prop.local_offset).to_f32_array();
         let r_y = z_up_to_gltf_quat(prop.local_rot).normalize().to_xyzw_f32();
         let ep_node = nodes.len();
@@ -736,7 +1051,7 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
                 };
 
                 let t_acc = bin.push_vec3_f32(&t_vals, None, false);
-                let r_acc = bin.push_vec4_f32(&r_vals, None);
+                let r_acc = bin.push_float_vectors(&r_vals, None);
 
                 let s_t = samplers.len();
                 samplers.push(json!({
@@ -777,8 +1092,50 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
                 }
             }
 
+            // Sculpted morph targets: one weights channel per mesh node, from keyed tracks, facial
+            // channels routed by name, and stand-ins for the facial channels nothing else takes
+            if any_sculpted {
+                let wmap = c.morph_weights_by_target(has_target);
+                let fac_live = c.facial.as_ref().filter(|f| !f.blink_weights.is_empty());
+                // A stand-in moves only in clips where no sculpted target takes its channel
+                let unrouted = c.unrouted_facial_channels(has_target);
+                let nf = c.times.len();
+                for (node_i, slots) in &morph_nodes {
+                    let drives = slots.iter().any(|sl| match sl {
+                        MorphSlot::Sculpted(n) => wmap.contains_key(n),
+                        MorphSlot::StandIn(_) => fac_live.is_some(),
+                    });
+                    if !drives {
+                        continue;
+                    }
+                    let mut w_flat: Vec<f32> = Vec::with_capacity(nf * slots.len());
+                    for fi in 0..nf {
+                        for sl in slots {
+                            w_flat.push(match sl {
+                                MorphSlot::Sculpted(n) => wmap.get(n).and_then(|w| w.get(fi).copied()).unwrap_or(0.0),
+                                MorphSlot::StandIn(ch) if unrouted.contains(ch) => {
+                                    fac_live.and_then(|f| f.channel(ch).get(fi).copied()).unwrap_or(0.0)
+                                }
+                                MorphSlot::StandIn(_) => 0.0,
+                            });
+                        }
+                    }
+                    let w_acc = bin.push_f32_scalars(&w_flat, false);
+                    let s_w = samplers.len();
+                    samplers.push(json!({
+                        "input": time_acc,
+                        "interpolation": "LINEAR",
+                        "output": w_acc
+                    }));
+                    channels.push(json!({
+                        "sampler": s_w,
+                        "target": { "node": *node_i, "path": "weights" }
+                    }));
+                }
+            }
+
             // Emit glTF 2.0 facial morph targets (`blink`, `jaw_open`, `smile`) if `c.facial` is present
-            if let Some(ref fac) = c.facial {
+            if let Some(ref fac) = c.facial.as_ref().filter(|_| !any_sculpted) {
                 if !fac.blink_weights.is_empty() && !meshes.is_empty() {
                     // Attach 3 facial morph targets to the first skinned mesh (or head link mesh) once
                     let target_mesh_and_node = rig
@@ -797,22 +1154,30 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
                         });
                     if let Some((mi, ni)) = target_mesh_and_node {
                         if meshes[mi]["primitives"][0].get("targets").is_none() {
-                            let pos_acc_i = meshes[mi]["primitives"][0]["attributes"]["POSITION"]
-                                .as_u64()
-                                .unwrap_or(0) as usize;
-                            let vcount = bin.accessors[pos_acc_i]["count"].as_u64().unwrap_or(0) as usize;
-                            if vcount > 0 {
-                                let d_blink = vec![[0.0_f32, -0.004, 0.0]; vcount];
-                                let d_jaw = vec![[0.0_f32, -0.012, 0.004]; vcount];
-                                let d_smile = vec![[0.006_f32, 0.004, 0.002]; vcount];
-                                let a0 = bin.push_vec3_f32(&d_blink, Some(34962), true);
-                                let a1 = bin.push_vec3_f32(&d_jaw, Some(34962), true);
-                                let a2 = bin.push_vec3_f32(&d_smile, Some(34962), true);
-                                meshes[mi]["primitives"][0]["targets"] = json!([
-                                    { "POSITION": a0 },
-                                    { "POSITION": a1 },
-                                    { "POSITION": a2 }
-                                ]);
+                            // Each primitive has its own POSITION count; all get the same targets.
+                            let counts: Vec<usize> = meshes[mi]["primitives"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .map(|prim| {
+                                    let pos_acc_i = prim["attributes"]["POSITION"].as_u64().unwrap_or(0);
+                                    bin.accessors[pos_acc_i as usize]["count"].as_u64().unwrap_or(0) as usize
+                                })
+                                .collect();
+                            if counts.iter().all(|&vcount| vcount > 0) {
+                                for (pi, vcount) in counts.into_iter().enumerate() {
+                                    let d_blink = vec![[0.0_f32, -0.004, 0.0]; vcount];
+                                    let d_jaw = vec![[0.0_f32, -0.012, 0.004]; vcount];
+                                    let d_smile = vec![[0.006_f32, 0.004, 0.002]; vcount];
+                                    let a0 = bin.push_vec3_f32(&d_blink, Some(34962), true);
+                                    let a1 = bin.push_vec3_f32(&d_jaw, Some(34962), true);
+                                    let a2 = bin.push_vec3_f32(&d_smile, Some(34962), true);
+                                    meshes[mi]["primitives"][pi]["targets"] = json!([
+                                        { "POSITION": a0 },
+                                        { "POSITION": a1 },
+                                        { "POSITION": a2 }
+                                    ]);
+                                }
                                 meshes[mi]["weights"] = json!([0.0, 0.0, 0.0]);
                                 meshes[mi]["extras"] = json!({ "targetNames": ["blink", "jaw_open", "smile"] });
                             }
@@ -871,11 +1236,11 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
         "scenes": [{ "name": rig.name, "nodes": [0] }],
         "nodes": nodes,
         "meshes": meshes,
-        "materials": materials,
         "buffers": [{ "byteLength": bin.data.len() }],
         "bufferViews": bin.buffer_views,
         "accessors": bin.accessors
     });
+    materials.write_into(&mut gltf);
     if !skins.is_empty() {
         gltf["skins"] = json!(skins);
     }
@@ -883,26 +1248,43 @@ fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<
         gltf["animations"] = json!(animations);
     }
 
-    let mut json_bytes = serde_json::to_vec(&gltf).map_err(|e| e.to_string())?;
+    pack_glb(&gltf, &bin.data, &[])
+}
+
+pub(super) fn pack_glb(
+    gltf: &Value,
+    bin: &[u8],
+    extra_chunks: &[(u32, &[u8])],
+) -> Result<Vec<u8>, String> {
+    let mut json_bytes = serde_json::to_vec(gltf).map_err(|e| e.to_string())?;
     while json_bytes.len() % 4 != 0 {
         json_bytes.push(b' ');
     }
 
-    let total_len = 12 + 8 + json_bytes.len() + 8 + bin.data.len();
+    let bin_pad = (4 - (bin.len() % 4)) % 4;
+    let bin_len = bin.len() + bin_pad;
+    let extra_len: usize = extra_chunks.iter().map(|(_, bytes)| 8 + bytes.len()).sum();
+    let total_len = 12 + 8 + json_bytes.len() + 8 + bin_len + extra_len;
+    let glb_len = u32::try_from(total_len).map_err(|_| "GLB exceeds the 32-bit file size limit")?;
     let mut glb = Vec::with_capacity(total_len);
     glb.extend_from_slice(b"glTF");
     glb.extend_from_slice(&2u32.to_le_bytes());
-    glb.extend_from_slice(&(total_len as u32).to_le_bytes());
+    glb.extend_from_slice(&glb_len.to_le_bytes());
 
     glb.extend_from_slice(&(json_bytes.len() as u32).to_le_bytes());
     glb.extend_from_slice(&0x4E4F_534Au32.to_le_bytes());
     glb.extend_from_slice(&json_bytes);
 
-    glb.extend_from_slice(&(bin.data.len() as u32).to_le_bytes());
+    glb.extend_from_slice(&(bin_len as u32).to_le_bytes());
     glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
-    glb.extend_from_slice(&bin.data);
+    glb.extend_from_slice(bin);
+    glb.resize(glb.len() + bin_pad, 0);
 
-    let _ = Vec3::ZERO; // keep import clean
+    for &(kind, bytes) in extra_chunks {
+        glb.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        glb.extend_from_slice(&kind.to_le_bytes());
+        glb.extend_from_slice(bytes);
+    }
     Ok(glb)
 }
 
@@ -930,5 +1312,61 @@ impl ExporterAddon for GlbExporter {
             bytes,
             mime: "model/gltf-binary".into(),
         }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skinned_morph_targets_and_weight_animation_export() {
+        let mut rig = RigGraph::new("morph_hero");
+        let root = rig.add_bone_world("head", None, Vec3::ZERO, Vec3::new(0.0, 0.0, 0.4), None);
+        let mut head_box = bonedry_core::TriMesh::make_box("body", 0.3, 0.3, 0.4);
+        head_box.add_morph_stroke("blink", Vec3::new(0.1, 0.03, 0.1), 0.15, Vec3::new(0.0, 0.0, -0.02), true, None, None);
+        head_box.add_morph_stroke("happy", Vec3::new(0.1, 0.04, 0.0), 0.15, Vec3::new(-0.01, 0.01, 0.02), true, None, None);
+        let nv = head_box.positions.len();
+        rig.skinned_meshes.push(bonedry_core::SkinnedMesh {
+            name: "head_skin".into(),
+            mesh: std::sync::Arc::new(head_box),
+            rest_world: bonedry_core::Transform::IDENTITY,
+            joint_links: vec![root],
+            inverse_bind_transforms: vec![bonedry_core::Transform::IDENTITY],
+            joints: vec![[0, 0, 0, 0]; nv],
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; nv],
+            cor_centers: None,
+            deform_mode: bonedry_core::DeformMode::Lbs,
+        });
+
+        let mut clip = Clip::new("emote", 0.5, 10.0, false);
+        clip.link_tracks = rig
+            .links
+            .iter()
+            .map(|l| bonedry_core::LinkTrack {
+                link_id: l.id,
+                link_name: l.name.clone(),
+                positions: vec![l.rest_world.pos; clip.num_frames()],
+                rotations: vec![l.rest_world.rot; clip.num_frames()],
+                scales: vec![l.rest_world.scale; clip.num_frames()],
+            })
+            .collect();
+        clip.morph_tracks.push(bonedry_core::MorphTrack {
+            target_name: "blink".into(),
+            weights: vec![0.0, 0.5, 1.0, 0.5, 0.0, 0.0],
+        });
+
+        let glb = export_glb_bytes(&rig, Some(&clip)).expect("export morph glb");
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let j: Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+        let mesh = &j["meshes"][0];
+        assert_eq!(mesh["weights"], json!([0.0, 0.0]));
+        assert_eq!(mesh["extras"]["targetNames"], json!(["blink", "happy"]));
+        assert_eq!(mesh["primitives"][0]["targets"].as_array().unwrap().len(), 2);
+        let chs = j["animations"][0]["channels"].as_array().unwrap();
+        let w: Vec<&Value> = chs.iter().filter(|c| c["target"]["path"] == "weights").collect();
+        assert_eq!(w.len(), 1);
+        let s = &j["animations"][0]["samplers"][w[0]["sampler"].as_u64().unwrap() as usize];
+        assert_eq!(j["accessors"][s["output"].as_u64().unwrap() as usize]["count"], json!(12));
     }
 }

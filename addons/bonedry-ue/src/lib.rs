@@ -245,7 +245,7 @@ impl ExporterAddon for Ue5UsdaExporter {
         let usda = emit_usda(&ue_rig, ue_clip.as_ref(), &opts);
         let retarget = build_ue5_retarget_map(&ue_rig, ue_clip.as_ref(), baked);
         let retarget_json = serde_json::to_vec_pretty(&retarget).map_err(|e| e.to_string())?;
-        Ok(vec![
+        let mut arts = vec![
             ExportArtifact {
                 path: ctx.requested_path.clone(),
                 bytes: usda.into_bytes(),
@@ -256,7 +256,9 @@ impl ExporterAddon for Ue5UsdaExporter {
                 bytes: retarget_json,
                 mime: "application/json".into(),
             },
-        ])
+        ];
+        arts.extend(bonedry_usd::usd_loss_report_artifact(ctx.rig, &ctx.requested_path)?);
+        Ok(arts)
     }
 }
 

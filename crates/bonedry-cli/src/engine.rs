@@ -20,10 +20,11 @@ use bonedry_export::{
 use bonedry_lint::{lint_rig_and_clip, lint_rig_and_clip_2d, LintConfig};
 use bonedry_motion::{
     apply_secondary_chain, build_humanoid_balance_rig, extract_joint_state_from_clip,
-    generate_actuate, generate_explode, generate_ik_track, generate_turntable, generate_walk_cycle,
+    apply_morph_keys_3d, generate_actuate, generate_explode, generate_ik_track, generate_keyframe_clip_3d,
+    generate_turntable, generate_walk_cycle,
     generate_wind_sway, rollout_balance_policy, rollout_rig_policy, smooth_clip_spring,
     transition_inertial_quintic, ActuateTarget, ActuateTarget2D, BalanceEpisodeTelemetry, EaseMode,
-    ExplodeAxis, IkTrack2DSpec, IkTrackSpec, Keyframe2DSpec, PolicyMlp, RigEpisodeTelemetry,
+    ExplodeAxis, IkTrack2DSpec, IkTrackSpec, Keyframe2DSpec, Keyframe3DSpec, KeyframeChannel3D, KeyframeSet3D, PolicyMlp, RigEpisodeTelemetry,
     RigRlSpec, RigRolloutConfig, ShoveEvent, StrideWheelConfig, WindSwayConfig, BALANCE_ACT_DIM,
     BALANCE_OBS_DIM,
 };
@@ -69,6 +70,8 @@ pub(crate) enum RuntimeVal {
         fps: f64,
         looped: bool,
         actuates: Vec<ActuateTarget>,
+        /// Pending 3D `keyframe()` data, resolved when the clip ends.
+        keyframes: KeyframeSet3D,
         clip: Option<Clip>,
         lint_cfg: LintConfig,
     },
@@ -146,6 +149,9 @@ pub struct BoneDryEngine {
     /// When true alongside `strict`, lint warnings also fail evaluation with exit code 2.
     pub deny_warnings: bool,
     pub captured_outputs: Vec<ExportArtifact>,
+    /// Contact-sheet `.png` exports frame this bone (and its children), with an optional radius in
+    /// meters (`--focus`, `--focus-radius`, MCP `focus`/`focus_radius`). `export(focus=)` sets it per call.
+    pub png_focus: Option<(String, Option<f64>)>,
     /// `refine_skin()` outcomes of the script being evaluated.
     skin_refine_log: RefCell<Vec<SkinRefineSummary>>,
 }
@@ -197,6 +203,7 @@ impl BoneDryEngine {
             memory_only: cfg!(target_arch = "wasm32"),
             deny_warnings: false,
             captured_outputs: Vec::new(),
+            png_focus: None,
             skin_refine_log: RefCell::new(Vec::new()),
         }
     }
@@ -487,11 +494,16 @@ impl BoneDryEngine {
                 fps,
                 looped,
                 actuates,
+                keyframes,
                 clip,
                 lint_cfg,
             } => {
                 let mut final_clip = if let Some(c) = clip {
                     Some(c)
+                } else if keyframes.has_bone_work() {
+                    Some(generate_keyframe_clip_3d(
+                        &rig, name.clone(), duration, fps, looped, &keyframes,
+                    ))
                 } else if !actuates.is_empty() {
                     Some(generate_actuate(
                         &rig,
@@ -502,10 +514,17 @@ impl BoneDryEngine {
                         &actuates,
                         XpbdConfig::default(),
                     ))
+                } else if !keyframes.is_empty() {
+                    // Morph weight keys only: rest-pose bones
+                    Some(generate_keyframe_clip_3d(
+                        &rig, name.clone(), duration, fps, looped, &keyframes,
+                    ))
                 } else {
                     None
                 };
                 if let Some(ref mut c) = final_clip {
+                    // `keyframe(morph=)` keys ride on whatever clip the stages made (idempotent)
+                    apply_morph_keys_3d(c, &keyframes);
                     if !rig.cloths.is_empty() && c.cloth_tracks.is_empty() {
                         simulate_cloth_3d(&rig, c, &ClothSim3DConfig::default());
                     }
@@ -520,6 +539,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    keyframes,
                     clip: final_clip,
                     lint_cfg,
                 }
@@ -1063,6 +1083,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    keyframes: KeyframeSet3D::default(),
                     clip: Some(chosen),
                     lint_cfg: LintConfig::default(),
                 })
@@ -1116,6 +1137,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    keyframes: KeyframeSet3D::default(),
                     clip: Some(clip),
                     lint_cfg: LintConfig::default(),
                 })
@@ -1974,6 +1996,11 @@ impl BoneDryEngine {
                     .map(|s| s.to_string())
                     .or(pos_clip_name)
                     .unwrap_or_else(|| "clip".to_string());
+                // In-place travel speed of a keyframe clip (foot_lock windows glide back at it)
+                let speed = get_kw(&call.args, "speed")
+                    .map(|v| v.as_f64())
+                    .transpose()?
+                    .map(|v| v * sc);
                 Ok(RuntimeVal::ClipBuilder {
                     rig,
                     name,
@@ -1981,8 +2008,135 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    keyframes: KeyframeSet3D {
+                        in_place_speed_mps: speed,
+                        ..KeyframeSet3D::default()
+                    },
                     clip: None,
                     lint_cfg: LintConfig::default(),
+                })
+            }
+            "keyframe" => {
+                let RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    mut keyframes,
+                    clip: stage_clip,
+                    lint_cfg: lc,
+                } = input
+                else {
+                    return Err("keyframe() must follow animate()".into());
+                };
+                let parse_ease = |keyframes: &mut KeyframeSet3D| -> Result<EaseMode, String> {
+                    Ok(match get_kw(&call.args, "ease").map(|v| v.as_str()).transpose()? {
+                        None => EaseMode::Smoothstep,
+                        Some(e) => {
+                            if !matches!(e, "linear" | "cubic" | "smoothstep" | "sine")
+                                && !keyframes.unknown_eases.iter().any(|u| u == e)
+                            {
+                                keyframes.unknown_eases.push(e.to_string());
+                            }
+                            EaseMode::parse(e)
+                        }
+                    })
+                };
+                // `keyframe(time=, morph="name", weight=, ease=)`: a morph target weight key
+                if let Some(mv) = get_kw(&call.args, "morph") {
+                    let target = mv.as_str()?.to_string();
+                    for other in ["link", "bone", "rot", "twist", "offset", "at", "angle", "scale", "shear"] {
+                        if get_kw(&call.args, other).is_some() {
+                            return Err(format!(
+                                "keyframe(morph=) takes time=, weight= and ease=, not {other}= (key the bone in its own keyframe)"
+                            ));
+                        }
+                    }
+                    let time = get_kw(&call.args, "time")
+                        .ok_or("keyframe() requires time=T")?
+                        .as_f64()?;
+                    let weight = get_kw(&call.args, "weight")
+                        .ok_or("keyframe(morph=) requires weight=W")?
+                        .as_f64()?;
+                    let known = rig
+                        .skinned_meshes
+                        .iter()
+                        .any(|sm| sm.mesh.morph_targets.iter().any(|m| m.name == target));
+                    if !known {
+                        return Err(format!(
+                            "keyframe(morph=\"{target}\"): no morph_target(\"{target}\") on the rig's skinned meshes"
+                        ));
+                    }
+                    let ease = parse_ease(&mut keyframes)?;
+                    keyframes.keys.push(Keyframe3DSpec {
+                        time,
+                        channel: KeyframeChannel3D::Morph { target, weight },
+                        ease,
+                    });
+                    // Morph keys ride on a clip a stage already made (e.g. walk_cycle)
+                    return Ok(RuntimeVal::ClipBuilder {
+                        rig,
+                        name,
+                        duration,
+                        fps,
+                        looped,
+                        actuates,
+                        keyframes,
+                        clip: stage_clip,
+                        lint_cfg: lc,
+                    });
+                }
+                if get_kw(&call.args, "weight").is_some() {
+                    return Err("keyframe(weight=) needs morph=\"name\"".into());
+                }
+                for two_d in ["at", "angle", "scale", "shear"] {
+                    if get_kw(&call.args, two_d).is_some() {
+                        return Err(format!(
+                            "keyframe({two_d}=) is 2D; a 3D keyframe takes rot=, twist= and offset= (deltas from rest)"
+                        ));
+                    }
+                }
+                let time = get_kw(&call.args, "time")
+                    .ok_or("keyframe() requires time=T")?
+                    .as_f64()?;
+                let bname = get_kw(&call.args, "link")
+                    .or_else(|| get_kw(&call.args, "bone"))
+                    .ok_or("keyframe() on a 3D clip requires link=\"name\"")?
+                    .as_str()?;
+                let link = rig
+                    .link_id(bname)
+                    .ok_or_else(|| format!("keyframe(): unknown bone '{bname}'"))?;
+                let rot_deg = get_kw(&call.args, "rot").map(|v| v.as_vec3()).transpose()?;
+                let twist_deg = get_kw(&call.args, "twist").map(|v| v.as_f64()).transpose()?;
+                let offset_m = get_kw(&call.args, "offset")
+                    .map(|v| v.as_vec3().map(|m| m * sc))
+                    .transpose()?;
+                if rot_deg.is_none() && twist_deg.is_none() && offset_m.is_none() {
+                    return Err(format!("keyframe(link=\"{bname}\") requires rot=, twist= or offset="));
+                }
+                let ease = parse_ease(&mut keyframes)?;
+                keyframes.keys.push(Keyframe3DSpec {
+                    time,
+                    channel: KeyframeChannel3D::Bone {
+                        link,
+                        rot_deg,
+                        twist_deg,
+                        offset_m,
+                    },
+                    ease,
+                });
+                Ok(RuntimeVal::ClipBuilder {
+                    rig,
+                    name,
+                    duration,
+                    fps,
+                    looped,
+                    actuates,
+                    keyframes,
+                    clip: None,
+                    lint_cfg: lc,
                 })
             }
             "actuate" => {
@@ -1993,6 +2147,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     mut actuates,
+                    keyframes,
                     lint_cfg: lc,
                     ..
                 } = input
@@ -2055,6 +2210,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    keyframes,
                     clip: None,
                     lint_cfg: lc,
                 })
@@ -2096,6 +2252,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    keyframes: KeyframeSet3D::default(),
                     clip: Some(clip),
                     lint_cfg: lc,
                 })
@@ -2126,6 +2283,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    keyframes: KeyframeSet3D::default(),
                     clip: Some(clip),
                     lint_cfg: lc,
                 })
@@ -2213,6 +2371,7 @@ impl BoneDryEngine {
                         fps,
                         looped: false,
                         actuates: Vec::new(),
+                        keyframes: KeyframeSet3D::default(),
                         clip: Some(clip),
                         lint_cfg: lc,
                     })
@@ -2268,6 +2427,7 @@ impl BoneDryEngine {
                         fps,
                         looped: false,
                         actuates: Vec::new(),
+                        keyframes: KeyframeSet3D::default(),
                         clip: Some(clip),
                         lint_cfg: lc,
                     })
@@ -2423,6 +2583,7 @@ impl BoneDryEngine {
                     fps: out_fps,
                     looped: false,
                     actuates: Vec::new(),
+                    keyframes: KeyframeSet3D::default(),
                     clip: Some(merged_clip),
                     lint_cfg: lc,
                 })
@@ -2477,6 +2638,7 @@ impl BoneDryEngine {
                     fps,
                     looped: true,
                     actuates: Vec::new(),
+                    keyframes: KeyframeSet3D::default(),
                     clip: Some(clip),
                     lint_cfg: lc,
                 })
@@ -2519,6 +2681,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    keyframes: KeyframeSet3D::default(),
                     clip: Some(clip),
                     lint_cfg: lc,
                 })
@@ -2536,6 +2699,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    keyframes,
                     mut clip,
                     lint_cfg: lc,
                 } = finalized
@@ -2567,6 +2731,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    keyframes,
                     clip,
                     lint_cfg: lc,
                 })
@@ -2605,6 +2770,7 @@ impl BoneDryEngine {
                     fps,
                     looped: false,
                     actuates: Vec::new(),
+                    keyframes: KeyframeSet3D::default(),
                     clip: Some(out_clip),
                     lint_cfg: LintConfig::default(),
                 })
@@ -2671,6 +2837,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates: Vec::new(),
+                    keyframes: KeyframeSet3D::default(),
                     clip: Some(clip),
                     lint_cfg: lc,
                 })
@@ -2706,6 +2873,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    keyframes,
                     clip,
                     lint_cfg: lc,
                 } = input
@@ -2715,6 +2883,8 @@ impl BoneDryEngine {
 
                 let base_clip = if let Some(c) = clip {
                     c
+                } else if keyframes.has_bone_work() || (actuates.is_empty() && !keyframes.is_empty()) {
+                    generate_keyframe_clip_3d(&rig, name.clone(), duration, fps, looped, &keyframes)
                 } else if !actuates.is_empty() {
                     let mut xpbd_cfg = XpbdConfig::default();
                     if mode == "solver" || mode == "auto" {
@@ -2727,7 +2897,7 @@ impl BoneDryEngine {
                     return Err("avoid_collisions() has no motion clip or actuations to guard".into());
                 };
 
-                let resolved_clip = if mode == "solver" {
+                let mut resolved_clip = if mode == "solver" {
                     base_clip
                 } else {
                     let rcfg = CollisionResolveConfig {
@@ -2739,6 +2909,7 @@ impl BoneDryEngine {
                     let (c_out, _rep) = resolve_clip_collisions(&rig, &base_clip, &rcfg);
                     c_out
                 };
+                apply_morph_keys_3d(&mut resolved_clip, &keyframes);
 
                 Ok(RuntimeVal::ClipBuilder {
                     rig,
@@ -2747,6 +2918,7 @@ impl BoneDryEngine {
                     fps: resolved_clip.fps,
                     looped,
                     actuates: Vec::new(),
+                    keyframes: KeyframeSet3D::default(),
                     clip: Some(resolved_clip),
                     lint_cfg: lc,
                 })
@@ -2760,6 +2932,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    keyframes,
                     clip,
                     lint_cfg: lc,
                 } = finalized
@@ -2778,6 +2951,7 @@ impl BoneDryEngine {
                     fps,
                     looped,
                     actuates,
+                    keyframes,
                     clip: smoothed,
                     lint_cfg: lc,
                 })
@@ -2826,6 +3000,19 @@ impl BoneDryEngine {
                 let out_list = get_kw(&call.args, "out")
                     .ok_or("export() requires out=[...]")?
                     .as_list()?;
+                let export_focus = match get_kw(&call.args, "focus").map(|v| v.as_str()).transpose()? {
+                    Some(b) => {
+                        if rig.link_id(b).is_none() {
+                            return Err(format!("export(focus=): unknown bone '{b}'"));
+                        }
+                        let r = get_kw(&call.args, "focus_radius")
+                            .map(|v| v.as_f64())
+                            .transpose()?
+                            .map(|r| r * sc);
+                        Some((b.to_string(), r))
+                    }
+                    None => None,
+                };
                 for ov in out_list {
                     let rel = ov.as_str()?;
                     let p = Path::new(rel);
@@ -2833,6 +3020,16 @@ impl BoneDryEngine {
                         Some(bd) if p.is_relative() => bd.join(p),
                         _ => p.to_path_buf(),
                     };
+                    if let Some(art) = self.focused_png_with(
+                        export_focus.as_ref().or(self.png_focus.as_ref()),
+                        &rig,
+                        clip_opt.as_ref(),
+                        Some(&lint_rep),
+                        &full,
+                    ) {
+                        pending_artifacts.push(art);
+                        continue;
+                    }
                     if full.to_string_lossy().ends_with(".telemetry.png") {
                         if let (Some(c), Some(tel)) = (clip_opt.as_ref(), last_tel.as_ref().or(self.last_telemetry.as_ref())) {
                             let bytes = match tel {

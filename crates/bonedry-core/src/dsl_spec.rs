@@ -111,6 +111,7 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "loop_weld",
     "mirror_bones",
     "mirror_clip",
+    "morph_target",
     "pack_clips",
     "pair_scene",
     "part_biped",
@@ -149,6 +150,7 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "root_motion",
     "rope_2d",
     "rope_3d",
+    "rotation_constraint",
     "run_cycle",
     "scale_rig",
     "secondary_chain",
@@ -266,6 +268,15 @@ Combat, Layering, Traversal & Cleanliness:
   idle_breathe(amp=1.0) | run_cycle(speed=3.2, stride=1.25) | swing_attack(arm="right"|"left", damage=30, radius=0.24)
   hit_react(dir=(-1,0,0), strength=1.0) | mirror_clip(name="...") | additive_layer(overlay, mask=["spine","chest","head","upper_arm_R","forearm_R"], weight=1.0)
   two_hand_grip(arm="left") | look_at(target=(x,y,z), weight=1.0) | foot_lock(thresh=0.05) | polish_motion(passes=4)
+
+3D Keyframes (deltas from rest in the rest pose's world axes, deg/m; resolved when the clip ends):
+  animate(name="walk", duration=1.6, loop=true, speed=0.5)            // speed = in-place travel; locked feet glide back
+  keyframe(time=0.5, link="thigh_L", rot=(rx,ry,rz), twist=deg, offset=(x,y,z), ease="smoothstep"|"cubic"|"linear")
+  foot_lock(bone="foot_L", from=0.0, to=0.6, fade=0.06, pole=(0.6,0,-0.1), heel=0.035, margin=0.002)   // plant + heel-toe roll + leg IK; heel/margin default scale with leg length
+  look_at(target=(x,y,z), weight=1.0, bone="head", axis=(1,0,0))      // one bone, local aim axis; no bone = spine/chest/head
+  mirror_clip(from="_L", to="_R", shift=0.5)                           // copy one side's keys onto the other (.L, -l, left...)
+  rotation_constraint("c", source="forearm_L", link="elbow_fix_L", ratio=0.5, mode="follow"|"share")
+  rotation_constraint("c", link=["spine","chest","upper_chest"], mode="spread")
   jump_arc(height=0.65, forward=0.6) | dodge_roll(dir=(1,0,0), distance=1.35) | crouch_walk(speed=0.9) | strafe_pack(eight_way=false)
   quadruped_rig("wolf") | quadruped_gait("trot"|"gallop", speed=4.2) | scale_rig(0.65)
 
@@ -273,6 +284,8 @@ Ragdoll, Synced Duels, Facial, Props & Engine Packs:
   ragdoll_death(at=0.15, duration=0.85, impulse=(-3.0,0.2,1.5))
   pair_scene(clip_a, clip_b, offset_a=(-0.6,0,0), yaw_a=0, offset_b=(0.7,0,0), yaw_b=180, sync_hitbox=true)
   blink_cycle(interval=2.6, duration=0.18) | lip_sync("Hold the line!", at=0.05, cps=12)
+  morph_target("blink_L", mesh="face", at=(x,y,z), radius=0.02, delta=(dx,dy,dz), z_min=z, z_max=z, mirror=false)  // repeat = more strokes
+  keyframe(time=0.4, morph="blink_L", weight=1.0, ease="smoothstep") | blink_cycle(shapes=[("blink", ["blink_L","blink_R"]), ("jaw_open", "jawOpen")])
   event("vfx_slash", at=0.28, value="impact") | hitbox("slash", bone="forearm_R", from=0.18, to=0.35, radius=0.22, damage=30, kind="hitbox"|"hurtbox"|"iframe")
   swap_slot("slot_head", at=0.16, attachment="battle_cry") | root_motion("extract"|"in_place") | pack_clips([slash, idle, walk, run])
   state_machine(entry="idle", transitions=[("idle","run",0.15,"speed>0.5")])
@@ -349,4 +362,16 @@ pub fn render_gbnf() -> String {
     }
     s.push('\n');
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gbnf_and_gamedev_spec_have_morph_target() {
+        let g = render_gbnf();
+        assert!(g.contains("\"morph_target\""));
+        assert!(SPEC_GAMEDEV.contains("morph_target(") && !SPEC_CORE.contains("morph"));
+    }
 }

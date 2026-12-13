@@ -39,6 +39,15 @@ impl Default for MaterialPbr {
     }
 }
 
+/// One named morph target (glTF morph target, USD/Maya blend shape, Blender shape key):
+/// a per-vertex position offset that a weight in `[0, 1]` (or beyond) blends in.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct MorphTarget {
+    pub name: String,
+    /// Per-vertex position offsets (Z-up meters), aligned with `TriMesh::positions`.
+    pub position_deltas: Vec<Vec3>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TriMesh {
     pub name: String,
@@ -46,6 +55,9 @@ pub struct TriMesh {
     pub normals: Vec<Vec3>,
     pub indices: Vec<[u32; 3]>,
     pub material: MaterialPbr,
+    /// Sculpted morph targets (`morph_target()`), exported as glTF `primitive.targets`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub morph_targets: Vec<MorphTarget>,
 }
 
 impl TriMesh {
@@ -56,9 +68,69 @@ impl TriMesh {
             normals: Vec::new(),
             indices,
             material: MaterialPbr::default(),
+            morph_targets: Vec::new(),
         };
         mesh.recompute_normals();
         mesh
+    }
+
+    /// Add one sculpt stroke to the morph target `name` (made on first use; later strokes add up).
+    /// Vertices within `radius` of `center` move by `delta` times a smoothstep falloff
+    /// (1 at the center, 0 at the radius). `z_min`/`z_max` keep vertices outside that height band
+    /// still. With `mirror`, the stroke is also applied at the mirror point across `Y = 0` with `delta.y`
+    /// negated, in the same target (both sides together); a stroke centered on `Y = 0` is not mirrored.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_morph_stroke(
+        &mut self,
+        name: &str,
+        center: Vec3,
+        radius: f64,
+        delta: Vec3,
+        mirror: bool,
+        z_min: Option<f64>,
+        z_max: Option<f64>,
+    ) {
+        let r = radius.max(1e-5);
+        let mirror_center = Vec3::new(center.x, -center.y, center.z);
+        let mirror_delta = Vec3::new(delta.x, -delta.y, delta.z);
+        let falloff = |p: Vec3, c: Vec3| -> f64 {
+            let d = (p - c).length();
+            if d >= r {
+                0.0
+            } else {
+                let u = 1.0 - d / r;
+                u * u * (3.0 - 2.0 * u)
+            }
+        };
+        let deltas: Vec<Vec3> = self
+            .positions
+            .iter()
+            .map(|&p| {
+                if z_min.is_some_and(|lo| p.z < lo) || z_max.is_some_and(|hi| p.z > hi) {
+                    return Vec3::ZERO;
+                }
+                let w0 = falloff(p, center);
+                if mirror && center.y.abs() > 1e-6 {
+                    // Where the two strokes overlap, blend them so the sum never exceeds one stroke
+                    let w1 = falloff(p, mirror_center);
+                    let wsum = (w0 + w1).max(1e-9);
+                    let scale = (w0 + w1).min(1.0) / wsum;
+                    (delta * w0 + mirror_delta * w1) * scale
+                } else {
+                    delta * w0
+                }
+            })
+            .collect();
+        if let Some(existing) = self.morph_targets.iter_mut().find(|m| m.name == name) {
+            for (acc, add) in existing.position_deltas.iter_mut().zip(deltas.iter()) {
+                *acc += *add;
+            }
+        } else {
+            self.morph_targets.push(MorphTarget {
+                name: name.to_string(),
+                position_deltas: deltas,
+            });
+        }
     }
 
     pub fn with_color(mut self, r: f32, g: f32, b: f32) -> Self {
@@ -145,6 +217,15 @@ impl TriMesh {
             normals,
             indices: self.indices.clone(),
             material: self.material.clone(),
+            morph_targets: self
+                .morph_targets
+                .iter()
+                .map(|mt| MorphTarget {
+                    name: mt.name.clone(),
+                    // A delta moves with the point: tf(p + d) - tf(p) = rot(scale * d).
+                    position_deltas: mt.position_deltas.iter().map(|&d| tf.transform_dir(d.comp_mul(tf.scale))).collect(),
+                })
+                .collect(),
         }
     }
 
@@ -459,5 +540,30 @@ fn bonedry_rot_from_z(dir: Vec3) -> crate::math::Quat {
         crate::math::Quat::IDENTITY
     } else {
         crate::math::Quat::from_rotation_arc(Vec3::Z, dir)
+    }
+}
+
+#[cfg(test)]
+mod morph_transform_tests {
+    use super::*;
+    use crate::math::Quat;
+
+    /// Known answer: a transformed target moves each point exactly as the transformed point would move.
+    #[test]
+    fn morph_deltas_follow_scale_and_rotation() {
+        let mut mesh = TriMesh::make_box("b", 1.0, 1.0, 1.0);
+        let d = Vec3::new(0.1, -0.2, 0.3);
+        mesh.morph_targets.push(MorphTarget { name: "t".into(), position_deltas: vec![d; mesh.positions.len()] });
+        let tf = Transform {
+            pos: Vec3::new(1.0, 2.0, 3.0),
+            rot: Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), std::f64::consts::FRAC_PI_2),
+            scale: Vec3::new(2.0, 3.0, 0.5),
+        };
+        let out = mesh.transformed(&tf);
+        for (i, &p) in mesh.positions.iter().enumerate() {
+            let want = tf.transform_point(p + d) - tf.transform_point(p);
+            let got = out.morph_targets[0].position_deltas[i];
+            assert!((got - want).length() < 1e-12, "vertex {i}: {got:?} vs {want:?}");
+        }
     }
 }

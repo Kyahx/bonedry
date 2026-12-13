@@ -964,6 +964,78 @@ fn dominant_axis_token(axis: Vec3) -> &'static str {
     }
 }
 
+/// One feature a USD export could not write (same shape as the URDF `export_loss_report.json`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UsdLossEntry {
+    pub kind: String,
+    pub name: String,
+    pub links: Vec<String>,
+    pub reason: String,
+}
+
+/// `<stem>.export_loss_report.json` of a USD export: written only when something was dropped.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct UsdLossReport {
+    pub source_rig: String,
+    pub target_format: String,
+    pub lossless: bool,
+    pub dropped_features: Vec<UsdLossEntry>,
+    pub approximated_features: Vec<UsdLossEntry>,
+}
+
+/// Sculpted morph targets (`morph_target()`) this exporter does not write as `UsdSkelBlendShape`;
+/// `None` when there are none.
+#[must_use]
+pub fn usd_loss_report(rig: &RigGraph) -> Option<UsdLossReport> {
+    let mut dropped: Vec<UsdLossEntry> = Vec::new();
+    for sm in &rig.skinned_meshes {
+        for mt in &sm.mesh.morph_targets {
+            if let Some(e) = dropped.iter_mut().find(|e| e.name == mt.name) {
+                e.links.push(sm.name.clone());
+            } else {
+                dropped.push(UsdLossEntry {
+                    kind: "blend_shape".into(),
+                    name: mt.name.clone(),
+                    links: vec![sm.name.clone()],
+                    reason: "USD export does not write UsdSkelBlendShape yet: the morph target and its weight animation are dropped; export .glb to keep them.".into(),
+                });
+            }
+        }
+    }
+    if dropped.is_empty() {
+        return None;
+    }
+    Some(UsdLossReport {
+        source_rig: rig.name.clone(),
+        target_format: "usda".into(),
+        lossless: false,
+        dropped_features: dropped,
+        approximated_features: Vec::new(),
+    })
+}
+
+/// The `<stem>.export_loss_report.json` artifact beside `requested_path`, if the export dropped anything.
+pub fn usd_loss_report_artifact(
+    rig: &RigGraph,
+    requested_path: &std::path::Path,
+) -> Result<Option<ExportArtifact>, String> {
+    let Some(report) = usd_loss_report(rig) else {
+        return Ok(None);
+    };
+    let stem = requested_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("scene")
+        .to_string();
+    let mut path = requested_path.to_path_buf();
+    path.set_file_name(format!("{stem}.export_loss_report.json"));
+    Ok(Some(ExportArtifact {
+        path,
+        bytes: serde_json::to_vec_pretty(&report).map_err(|e| e.to_string())?,
+        mime: "application/json".into(),
+    }))
+}
+
 pub struct UsdaExporter;
 
 impl ExporterAddon for UsdaExporter {
@@ -977,11 +1049,13 @@ impl ExporterAddon for UsdaExporter {
 
     fn export(&self, ctx: &ExportContext<'_>) -> Result<Vec<ExportArtifact>, String> {
         let usda = emit_usda(ctx.rig, ctx.clip, &UsdExportOptions::default());
-        Ok(vec![ExportArtifact {
+        let mut arts = vec![ExportArtifact {
             path: ctx.requested_path.clone(),
             bytes: usda.into_bytes(),
             mime: "text/plain".into(),
-        }])
+        }];
+        arts.extend(usd_loss_report_artifact(ctx.rig, &ctx.requested_path)?);
+        Ok(arts)
     }
 }
 
@@ -1008,7 +1082,8 @@ impl ExporterAddon for LayeredUsdaExporter {
             .unwrap_or("shot");
         let (root_usda, rig_usda, anim_usda, cfx_usda) =
             emit_layered_usda(ctx.rig, ctx.clip, stem_filename, &UsdExportOptions::default());
-        Ok(vec![
+        let loss = usd_loss_report_artifact(ctx.rig, &ctx.requested_path)?;
+        let mut arts = vec![
             ExportArtifact {
                 path: ctx.requested_path.clone(),
                 bytes: root_usda.into_bytes(),
@@ -1029,6 +1104,8 @@ impl ExporterAddon for LayeredUsdaExporter {
                 bytes: cfx_usda.into_bytes(),
                 mime: "text/plain".into(),
             },
-        ])
+        ];
+        arts.extend(loss);
+        Ok(arts)
     }
 }
