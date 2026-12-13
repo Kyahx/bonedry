@@ -26,6 +26,59 @@ fn is_unresolved_keyframe_clip(val: &RuntimeVal) -> bool {
     matches!(val, RuntimeVal::ClipBuilder { clip: None, actuates, .. } if actuates.is_empty())
 }
 
+/// `shapes=[("blink", "eyeBlink_L"), ("jaw_open", ["jawOpen", ...])]` of `blink_cycle`/`lip_sync`:
+/// `(channel, morph target)` pairs. Every named target must exist on the rig.
+fn parse_facial_shapes(op: &str, v: &Value, rig: &RigGraph) -> Result<Vec<(String, String)>, String> {
+    let Value::List(items) = v else {
+        return Err(format!("{op}(shapes=) takes (channel, target) pairs, e.g. shapes=[(\"blink\", \"eyeBlink_L\")]"));
+    };
+    let mut out = Vec::new();
+    for item in items {
+        let Value::Tuple(pair) = item else {
+            return Err(format!("{op}(shapes=) takes (channel, target) pairs, e.g. shapes=[(\"blink\", \"eyeBlink_L\")]"));
+        };
+        let [key, val] = pair.as_slice() else {
+            return Err(format!("{op}(shapes=): each entry is (\"channel\", \"target\")"));
+        };
+        let channel = key.as_str()?;
+        if !bonedry_core::FACIAL_CHANNELS.contains(&channel) {
+            return Err(format!(
+                "{op}(shapes=): unknown channel '{channel}' (expected one of {:?})",
+                bonedry_core::FACIAL_CHANNELS
+            ));
+        }
+        let targets: Vec<&str> = match val {
+            Value::List(names) => names.iter().map(|n| n.as_str()).collect::<Result<_, _>>()?,
+            other => vec![other.as_str()?],
+        };
+        for t in targets {
+            let known = rig
+                .skinned_meshes
+                .iter()
+                .any(|sm| sm.mesh.morph_targets.iter().any(|m| m.name == t));
+            if !known {
+                return Err(format!("{op}(shapes=): no morph_target(\"{t}\") on the rig's skinned meshes"));
+            }
+            let pair = (channel.to_string(), t.to_string());
+            if !out.contains(&pair) {
+                out.push(pair);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Add the `shapes=` pairs to the clip's facial track (after `blink_cycle`/`lip_sync` made it).
+fn add_facial_shapes(clip: &mut Option<Clip>, shapes: Vec<(String, String)>) {
+    if let Some(fac) = clip.as_mut().and_then(|c| c.facial.as_mut()) {
+        for pair in shapes {
+            if !fac.shapes.contains(&pair) {
+                fac.shapes.push(pair);
+            }
+        }
+    }
+}
+
 pub(crate) fn is_gamedev_3d_op(name: &str) -> bool {
     matches!(
         name,
@@ -60,6 +113,7 @@ pub(crate) fn is_gamedev_3d_op(name: &str) -> bool {
             | "pair_scene"
             | "blink_cycle"
             | "lip_sync"
+            | "morph_target"
             | "clean_mocap"
             | "stepped"
             | "squash_stretch"
@@ -1800,6 +1854,51 @@ impl BoneDryEngine {
                 })
             }
 
+            "morph_target" => {
+                let RuntimeVal::Rig(mut rig) = input else {
+                    return Err("morph_target() must follow a 3D rig with skinned meshes".into());
+                };
+                let sc = *units_scale;
+                let tname = get_pos_or_kw(&call.args, 0, "name")
+                    .ok_or("morph_target() requires a name: morph_target(\"blink_L\", ...)")?
+                    .as_str()?
+                    .to_string();
+                let center = get_kw(&call.args, "at")
+                    .ok_or("morph_target() requires at=(x,y,z)")?
+                    .as_vec3()?
+                    * sc;
+                let radius = get_kw(&call.args, "radius")
+                    .ok_or("morph_target() requires radius=R")?
+                    .as_f64()?
+                    * sc;
+                let delta = get_kw(&call.args, "delta")
+                    .ok_or("morph_target() requires delta=(dx,dy,dz)")?
+                    .as_vec3()?
+                    * sc;
+                let mirror = get_kw(&call.args, "mirror")
+                    .map(|v| v.as_bool())
+                    .transpose()?
+                    .unwrap_or(false);
+                let z_min = get_kw(&call.args, "z_min").map(|v| v.as_f64()).transpose()?.map(|z| z * sc);
+                let z_max = get_kw(&call.args, "z_max").map(|v| v.as_f64()).transpose()?.map(|z| z * sc);
+                let mesh_filter = get_kw(&call.args, "mesh").map(|v| v.as_str()).transpose()?;
+                let mut applied = 0usize;
+                for sm in &mut rig.skinned_meshes {
+                    if mesh_filter.is_none_or(|mf| sm.name == mf || sm.mesh.name == mf) {
+                        std::sync::Arc::make_mut(&mut sm.mesh)
+                            .add_morph_stroke(&tname, center, radius, delta, mirror, z_min, z_max);
+                        applied += 1;
+                    }
+                }
+                if applied == 0 {
+                    return Err(match mesh_filter {
+                        Some(mf) => format!("morph_target(\"{tname}\"): no skinned mesh named '{mf}'"),
+                        None => format!("morph_target(\"{tname}\"): the rig has no skinned mesh (bind_skin first)"),
+                    });
+                }
+                Ok(RuntimeVal::Rig(rig))
+            }
+
             "blink_cycle" => {
                 let finalized = self.finalize_val(input);
                 let RuntimeVal::ClipBuilder {
@@ -1828,8 +1927,14 @@ impl BoneDryEngine {
                     .map(|v| v.as_f64())
                     .transpose()?
                     .unwrap_or(0.25);
+                let shapes = get_kw(&call.args, "shapes")
+                    .map(|v| parse_facial_shapes("blink_cycle", v, &rig))
+                    .transpose()?;
                 if let Some(ref mut c) = clip {
                     apply_blink_cycle_3d(c, interval, bdur, phase);
+                }
+                if let Some(shapes) = shapes {
+                    add_facial_shapes(&mut clip, shapes);
                 }
                 Ok(RuntimeVal::ClipBuilder {
                     rig,
@@ -1871,8 +1976,14 @@ impl BoneDryEngine {
                     .map(|v| v.as_f64())
                     .transpose()?
                     .unwrap_or(12.0);
+                let shapes = get_kw(&call.args, "shapes")
+                    .map(|v| parse_facial_shapes("lip_sync", v, &rig))
+                    .transpose()?;
                 if let Some(ref mut c) = clip {
                     apply_lip_sync_3d(c, text, at, cps);
+                }
+                if let Some(shapes) = shapes {
+                    add_facial_shapes(&mut clip, shapes);
                 }
                 Ok(RuntimeVal::ClipBuilder {
                     rig,

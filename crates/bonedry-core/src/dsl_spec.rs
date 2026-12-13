@@ -277,7 +277,7 @@ Ragdoll, Synced Duels, Facial, Props & Engine Packs:
   pair_scene(clip_a, clip_b, offset_a=(-0.6,0,0), yaw_a=0, offset_b=(0.7,0,0), yaw_b=180, sync_hitbox=true)
   blink_cycle(interval=2.6, duration=0.18) | lip_sync("Hold the line!", at=0.05, cps=12)
   morph_target("blink_L", mesh="face", at=(x,y,z), radius=0.02, delta=(dx,dy,dz), z_min=z, z_max=z, mirror=false)  // repeat = more strokes
-  keyframe(time=0.4, morph="blink_L", weight=1.0, ease="smoothstep") | blink_cycle(shapes={"blink": ["blink_L","blink_R"], "jaw_open": "jawOpen"})
+  keyframe(time=0.4, morph="blink_L", weight=1.0, ease="smoothstep") | blink_cycle(shapes=[("blink", ["blink_L","blink_R"]), ("jaw_open", "jawOpen")])
   event("vfx_slash", at=0.28, value="impact") | hitbox("slash", bone="forearm_R", from=0.18, to=0.35, radius=0.22, damage=30, kind="hitbox"|"hurtbox"|"iframe")
   swap_slot("slot_head", at=0.16, attachment="battle_cry") | root_motion("extract"|"in_place") | pack_clips([slash, idle, walk, run])
   state_machine(entry="idle", transitions=[("idle","run",0.15,"speed>0.5")])
@@ -331,11 +331,9 @@ pub fn render_gbnf() -> String {
          op_call     ::= op_name ws \"(\" ws arg_list? ws \")\"\n\
          arg_list    ::= arg (ws \",\" ws arg)* (ws \",\")?\n\
          arg         ::= ident ws \"=\" ws value | value\n\
-         value       ::= tuple | list | dict | string | bool | num_expr | ident\n\
+         value       ::= tuple | list | string | bool | num_expr | ident\n\
          tuple       ::= \"(\" ws value (ws \",\" ws value)+ ws \")\"\n\
          list        ::= \"[\" ws (value (ws \",\" ws value)* (ws \",\")?)? ws \"]\"\n\
-         dict        ::= \"{\" ws (pair (ws \",\" ws pair)* (ws \",\")?)? ws \"}\"\n\
-         pair        ::= string ws \":\" ws value\n\
          num_expr    ::= term (ws (\"+\" | \"-\") ws term)*\n\
          term        ::= factor (ws (\"*\" | \"/\") ws factor)*\n\
          factor      ::= \"-\" factor | \"(\" ws num_expr ws \")\" | math_call | number | ident\n\
@@ -363,9 +361,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn gbnf_has_name_maps_and_morph_target() {
+    fn gbnf_and_gamedev_spec_have_morph_target() {
         let g = render_gbnf();
-        assert!(g.contains("dict        ::="));
         assert!(g.contains("\"morph_target\""));
         assert!(SPEC_GAMEDEV.contains("morph_target(") && !SPEC_CORE.contains("morph"));
     }
