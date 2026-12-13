@@ -32,7 +32,10 @@ pub use d2::{
     TransformConstraint2D, Vec2,
 };
 pub use math::{Aabb, DMat, Mat3, Quat, ThinSvd, Transform, Vec3};
-pub use mesh::{Axis, MaterialPbr, MorphTarget, TriMesh};
+pub use mesh::{
+    AlphaMode, Axis, MaterialGroup, MaterialPbr, MorphTarget, TextureImage, TextureSampler,
+    TriMesh,
+};
 pub use rig::{
     ActuatorSpec, DeformMode, EqualityConstraint, Joint, JointId, JointKind, Link, LinkId,
     MassProperties, PistonSpec, RigGraph, SkinBinding, SkinnedMesh, TendonSpec,

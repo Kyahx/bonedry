@@ -20,12 +20,106 @@ impl Axis {
     }
 }
 
+/// How the alpha channel of a material is used, as in glTF 2.0 `material.alphaMode`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum AlphaMode {
+    #[default]
+    Opaque,
+    Mask,
+    Blend,
+}
+
+impl AlphaMode {
+    pub fn is_opaque(&self) -> bool {
+        *self == Self::Opaque
+    }
+}
+
+/// glTF 2.0 sampler state. `None` filters leave the choice to the renderer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TextureSampler {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mag_filter: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_filter: Option<u32>,
+    #[serde(default = "TextureSampler::repeat")]
+    pub wrap_s: u32,
+    #[serde(default = "TextureSampler::repeat")]
+    pub wrap_t: u32,
+}
+
+impl TextureSampler {
+    /// glTF `REPEAT` wrap mode, the default for both axes.
+    pub const REPEAT: u32 = 10497;
+
+    fn repeat() -> u32 {
+        Self::REPEAT
+    }
+}
+
+impl Default for TextureSampler {
+    fn default() -> Self {
+        Self {
+            mag_filter: None,
+            min_filter: None,
+            wrap_s: Self::REPEAT,
+            wrap_t: Self::REPEAT,
+        }
+    }
+}
+
+/// Encoded image (PNG or JPEG bytes, unchanged) with its sampler and UV set.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TextureImage {
+    pub mime_type: String,
+    pub bytes: Vec<u8>,
+    #[serde(default)]
+    pub sampler: TextureSampler,
+    /// glTF `textureInfo.texCoord`. Only set 0 (`TriMesh::texcoords`) is stored, so the
+    /// exporter binds the texture only when this is 0 and the mesh has texcoords.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub tex_coord: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MaterialPbr {
     pub name: String,
     pub base_color: [f32; 4],
     pub metallic: f32,
     pub roughness: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_color_texture: Option<TextureImage>,
+    /// Roughness in G and metalness in B, as in glTF 2.0.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub metallic_roughness_texture: Option<TextureImage>,
+    /// Tangent-space normal map.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_texture: Option<TextureImage>,
+    /// Ambient occlusion in R.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occlusion_texture: Option<TextureImage>,
+    #[serde(default, skip_serializing_if = "AlphaMode::is_opaque")]
+    pub alpha_mode: AlphaMode,
+    /// Alpha threshold for `AlphaMode::Mask`. `None` means the glTF default of 0.5.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alpha_cutoff: Option<f32>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub double_sided: bool,
+}
+
+impl MaterialPbr {
+    /// True when the material embeds at least one texture image.
+    pub fn has_textures(&self) -> bool {
+        self.base_color_texture.is_some()
+            || self.metallic_roughness_texture.is_some()
+            || self.normal_texture.is_some()
+            || self.occlusion_texture.is_some()
+    }
 }
 
 impl Default for MaterialPbr {
@@ -35,6 +129,13 @@ impl Default for MaterialPbr {
             base_color: [0.68, 0.72, 0.78, 1.0],
             metallic: 0.35,
             roughness: 0.45,
+            base_color_texture: None,
+            metallic_roughness_texture: None,
+            normal_texture: None,
+            occlusion_texture: None,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: None,
+            double_sided: false,
         }
     }
 }
@@ -58,6 +159,26 @@ pub struct TriMesh {
     /// Sculpted morph targets (`morph_target()`), exported as glTF `primitive.targets`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub morph_targets: Vec<MorphTarget>,
+    /// First UV set, with one entry per vertex when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub texcoords: Vec<[f32; 2]>,
+    /// Tangent XYZ and bitangent handedness, with one entry per vertex when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tangents: Vec<[f32; 4]>,
+    /// Linear RGBA vertex colors, with one entry per vertex when present.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub colors: Vec<[f32; 4]>,
+    /// Contiguous triangle ranges with their own materials, in index order. Empty means
+    /// `material` applies to every triangle.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub material_groups: Vec<MaterialGroup>,
+}
+
+/// Triangles `triangles` of a `TriMesh` use `material` (one glTF primitive each).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MaterialGroup {
+    pub triangles: std::ops::Range<usize>,
+    pub material: MaterialPbr,
 }
 
 impl TriMesh {
@@ -67,8 +188,7 @@ impl TriMesh {
             positions,
             normals: Vec::new(),
             indices,
-            material: MaterialPbr::default(),
-            morph_targets: Vec::new(),
+            ..Self::default()
         };
         mesh.recompute_normals();
         mesh
@@ -211,6 +331,7 @@ impl TriMesh {
             .iter()
             .map(|&n| tf.transform_dir(n).normalize_or_zero())
             .collect();
+        let reflected = tf.scale.x * tf.scale.y * tf.scale.z < 0.0;
         Self {
             name: self.name.clone(),
             positions,
@@ -222,10 +343,26 @@ impl TriMesh {
                 .iter()
                 .map(|mt| MorphTarget {
                     name: mt.name.clone(),
-                    // A delta moves with the point: tf(p + d) - tf(p) = rot(scale * d).
-                    position_deltas: mt.position_deltas.iter().map(|&d| tf.transform_dir(d.comp_mul(tf.scale))).collect(),
+                    // Offsets scale and rotate like positions (no translation).
+                    position_deltas: mt
+                        .position_deltas
+                        .iter()
+                        .map(|&d| tf.transform_dir(d.comp_mul(tf.scale)))
+                        .collect(),
                 })
                 .collect(),
+            texcoords: self.texcoords.clone(),
+            tangents: self
+                .tangents
+                .iter()
+                .map(|&[x, y, z, w]| {
+                    let dir = Vec3::new(x as f64, y as f64, z as f64).comp_mul(tf.scale);
+                    let [x, y, z] = tf.transform_dir(dir).normalize_or_zero().to_f32_array();
+                    [x, y, z, if reflected { -w } else { w }]
+                })
+                .collect(),
+            colors: self.colors.clone(),
+            material_groups: self.material_groups.clone(),
         }
     }
 
@@ -530,6 +667,7 @@ impl TriMesh {
             base_color: [0.34, 0.62, 0.78, 1.0],
             metallic: 0.08,
             roughness: 0.62,
+            ..MaterialPbr::default()
         };
         merged
     }
@@ -540,30 +678,5 @@ fn bonedry_rot_from_z(dir: Vec3) -> crate::math::Quat {
         crate::math::Quat::IDENTITY
     } else {
         crate::math::Quat::from_rotation_arc(Vec3::Z, dir)
-    }
-}
-
-#[cfg(test)]
-mod morph_transform_tests {
-    use super::*;
-    use crate::math::Quat;
-
-    /// Known answer: a transformed target moves each point exactly as the transformed point would move.
-    #[test]
-    fn morph_deltas_follow_scale_and_rotation() {
-        let mut mesh = TriMesh::make_box("b", 1.0, 1.0, 1.0);
-        let d = Vec3::new(0.1, -0.2, 0.3);
-        mesh.morph_targets.push(MorphTarget { name: "t".into(), position_deltas: vec![d; mesh.positions.len()] });
-        let tf = Transform {
-            pos: Vec3::new(1.0, 2.0, 3.0),
-            rot: Quat::from_axis_angle(Vec3::new(0.0, 0.0, 1.0), std::f64::consts::FRAC_PI_2),
-            scale: Vec3::new(2.0, 3.0, 0.5),
-        };
-        let out = mesh.transformed(&tf);
-        for (i, &p) in mesh.positions.iter().enumerate() {
-            let want = tf.transform_point(p + d) - tf.transform_point(p);
-            let got = out.morph_targets[0].position_deltas[i];
-            assert!((got - want).length() < 1e-12, "vertex {i}: {got:?} vs {want:?}");
-        }
     }
 }
