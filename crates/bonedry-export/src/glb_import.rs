@@ -1,7 +1,7 @@
 use crate::coords::{gltf_to_z_up_quat, gltf_to_z_up_vec3};
 use bonedry_core::{
-    Clip, JointKind, Link, LinkId, LinkTrack, MassProperties, MaterialPbr, Mat3, Quat, RigGraph,
-    SkinBinding, Transform, TriMesh, Vec3,
+    AlphaMode, Clip, JointKind, Link, LinkId, LinkTrack, MassProperties, MaterialPbr, Mat3, Quat,
+    RigGraph, SkinBinding, TextureImage, TextureSampler, Transform, TriMesh, Vec3,
 };
 use serde_json::Value;
 
@@ -277,6 +277,115 @@ fn append_surface_attribute<const N: usize>(
     Ok(())
 }
 
+/// Read `material` into a `MaterialPbr`, with embedded images, alpha mode and sidedness.
+/// Absent factors keep the BoneDry defaults unless the material has textures; then the
+/// glTF defaults (white, fully metallic, fully rough) apply so the maps read as authored.
+fn parse_material(
+    json: &Value,
+    bin: &[u8],
+    material: Option<usize>,
+) -> Result<MaterialPbr, String> {
+    let mut mat = MaterialPbr::default();
+    let Some(index) = material else {
+        return Ok(mat);
+    };
+    let mv = json["materials"]
+        .get(index)
+        .ok_or_else(|| format!("missing material {index}"))?;
+    if let Some(name) = mv["name"].as_str() {
+        mat.name = name.to_string();
+    }
+    let pbr = &mv["pbrMetallicRoughness"];
+    mat.base_color_texture = parse_texture(json, bin, &pbr["baseColorTexture"])?;
+    mat.metallic_roughness_texture = parse_texture(json, bin, &pbr["metallicRoughnessTexture"])?;
+    mat.normal_texture = parse_texture(json, bin, &mv["normalTexture"])?;
+    mat.occlusion_texture = parse_texture(json, bin, &mv["occlusionTexture"])?;
+    if mat.has_textures() {
+        mat.base_color = [1.0; 4];
+        mat.metallic = 1.0;
+        mat.roughness = 1.0;
+    }
+    if let Some(cf) = pbr["baseColorFactor"].as_array() {
+        if cf.len() == 4 {
+            mat.base_color = [
+                cf[0].as_f64().unwrap_or(0.7) as f32,
+                cf[1].as_f64().unwrap_or(0.7) as f32,
+                cf[2].as_f64().unwrap_or(0.7) as f32,
+                cf[3].as_f64().unwrap_or(1.0) as f32,
+            ];
+        }
+    }
+    if let Some(mf) = pbr["metallicFactor"].as_f64() {
+        mat.metallic = mf as f32;
+    }
+    if let Some(rf) = pbr["roughnessFactor"].as_f64() {
+        mat.roughness = rf as f32;
+    }
+    mat.alpha_mode = match mv["alphaMode"].as_str() {
+        None | Some("OPAQUE") => AlphaMode::Opaque,
+        Some("MASK") => AlphaMode::Mask,
+        Some("BLEND") => AlphaMode::Blend,
+        Some(other) => return Err(format!("material {index} has invalid alphaMode '{other}'")),
+    };
+    mat.alpha_cutoff = mv["alphaCutoff"].as_f64().map(|v| v as f32);
+    mat.double_sided = mv["doubleSided"].as_bool().unwrap_or(false);
+    Ok(mat)
+}
+
+/// Read a `textureInfo` whose image is stored in the GLB BIN chunk. Images referenced by
+/// `uri` are not embedded and are skipped, as before.
+fn parse_texture(json: &Value, bin: &[u8], info: &Value) -> Result<Option<TextureImage>, String> {
+    let Some(index) = info["index"].as_u64() else {
+        return Ok(None);
+    };
+    let texture = json["textures"]
+        .get(index as usize)
+        .ok_or_else(|| format!("missing texture {index}"))?;
+    let Some(source) = texture["source"].as_u64() else {
+        return Ok(None);
+    };
+    let image = json["images"]
+        .get(source as usize)
+        .ok_or_else(|| format!("missing image {source}"))?;
+    let Some(view) = image["bufferView"].as_u64() else {
+        return Ok(None);
+    };
+    let view = json["bufferViews"]
+        .get(view as usize)
+        .ok_or_else(|| format!("missing image buffer view {view}"))?;
+    if view["buffer"].as_u64() != Some(0) {
+        return Err("image must reference the GLB BIN buffer".into());
+    }
+    let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let length = view["byteLength"]
+        .as_u64()
+        .ok_or("missing image buffer view length")? as usize;
+    let bytes = start
+        .checked_add(length)
+        .and_then(|end| bin.get(start..end))
+        .ok_or("image exceeds the GLB BIN chunk")?;
+    let mime_type = image["mimeType"]
+        .as_str()
+        .ok_or("embedded image missing mimeType")?
+        .to_string();
+    let mut sampler = TextureSampler::default();
+    if let Some(si) = texture["sampler"].as_u64() {
+        let sv = json["samplers"]
+            .get(si as usize)
+            .ok_or_else(|| format!("missing sampler {si}"))?;
+        let field = |key: &str| sv[key].as_u64().map(|v| v as u32);
+        sampler.mag_filter = field("magFilter");
+        sampler.min_filter = field("minFilter");
+        sampler.wrap_s = field("wrapS").unwrap_or(TextureSampler::REPEAT);
+        sampler.wrap_t = field("wrapT").unwrap_or(TextureSampler::REPEAT);
+    }
+    Ok(Some(TextureImage {
+        mime_type,
+        bytes: bytes.to_vec(),
+        sampler,
+    }))
+}
+
 pub(crate) fn parse_node_local_tf(node: &Value) -> Transform {
     if let Some(m) = node.get("matrix").and_then(|v| v.as_array()) {
         if m.len() == 16 {
@@ -371,7 +480,6 @@ pub fn import_glb_bytes(bytes: &[u8]) -> Result<Vec<ImportedPart>, String> {
 
     let nodes = json["nodes"].as_array().cloned().unwrap_or_default();
     let meshes = json["meshes"].as_array().cloned().unwrap_or_default();
-    let materials = json["materials"].as_array().cloned().unwrap_or_default();
 
     // Determine root nodes from active scene or unparented nodes
     let mut root_indices: Vec<usize> = Vec::new();
@@ -433,7 +541,7 @@ pub fn import_glb_bytes(bytes: &[u8]) -> Result<Vec<ImportedPart>, String> {
                 let mut texcoords = Vec::new();
                 let mut tangents = Vec::new();
                 let mut colors = Vec::new();
-                let mut mat = MaterialPbr::default();
+                let mut material = None;
 
                 if let Some(prims) = mesh_val["primitives"].as_array() {
                     for prim in prims {
@@ -510,35 +618,15 @@ pub fn import_glb_bytes(bytes: &[u8]) -> Result<Vec<ImportedPart>, String> {
                             }
                         }
 
-                        if let Some(mi) = prim["material"].as_u64().map(|v| v as usize) {
-                            if let Some(mv) = materials.get(mi) {
-                                if let Some(mname) = mv["name"].as_str() {
-                                    mat.name = mname.to_string();
-                                }
-                                let pbr = &mv["pbrMetallicRoughness"];
-                                if let Some(cf) = pbr["baseColorFactor"].as_array() {
-                                    if cf.len() == 4 {
-                                        mat.base_color = [
-                                            cf[0].as_f64().unwrap_or(0.7) as f32,
-                                            cf[1].as_f64().unwrap_or(0.7) as f32,
-                                            cf[2].as_f64().unwrap_or(0.7) as f32,
-                                            cf[3].as_f64().unwrap_or(1.0) as f32,
-                                        ];
-                                    }
-                                }
-                                if let Some(mf) = pbr["metallicFactor"].as_f64() {
-                                    mat.metallic = mf as f32;
-                                }
-                                if let Some(rf) = pbr["roughnessFactor"].as_f64() {
-                                    mat.roughness = rf as f32;
-                                }
-                            }
+                        // One part has one material: the last primitive's material is kept.
+                        if let Some(mi) = prim["material"].as_u64() {
+                            material = Some(mi as usize);
                         }
                     }
                 }
 
                 let mut tri_mesh = TriMesh::new(name.clone(), positions, indices);
-                tri_mesh.material = mat;
+                tri_mesh.material = parse_material(&json, bin_bytes, material)?;
                 tri_mesh.texcoords = texcoords;
                 tri_mesh.tangents = tangents;
                 tri_mesh.colors = colors;

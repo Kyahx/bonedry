@@ -1,5 +1,8 @@
 use crate::coords::{z_up_to_gltf_quat, z_up_to_gltf_vec3};
-use bonedry_core::{Clip, ExportArtifact, ExportContext, ExporterAddon, Quat, RigGraph, TriMesh};
+use bonedry_core::{
+    AlphaMode, Clip, ExportArtifact, ExportContext, ExporterAddon, MaterialPbr, Quat, RigGraph,
+    TextureImage, TextureSampler, TriMesh,
+};
 use serde_json::{json, Value};
 
 pub(super) struct BinBuilder {
@@ -176,6 +179,19 @@ impl BinBuilder {
         acc_idx
     }
 
+    fn push_bytes(&mut self, bytes: &[u8]) -> usize {
+        self.align4();
+        let byte_offset = self.data.len();
+        self.data.extend_from_slice(bytes);
+        let bv_idx = self.buffer_views.len();
+        self.buffer_views.push(json!({
+            "buffer": 0,
+            "byteOffset": byte_offset,
+            "byteLength": bytes.len()
+        }));
+        bv_idx
+    }
+
     fn push_indices_u32(&mut self, tris: &[[u32; 3]]) -> usize {
         self.align4();
         let byte_offset = self.data.len();
@@ -237,13 +253,132 @@ fn add_surface_attributes(
     Ok(())
 }
 
+/// glTF materials with their embedded images, textures and samplers. Equal images,
+/// textures and samplers are written once, in first-use order.
+#[derive(Default)]
+struct MaterialTable<'a> {
+    materials: Vec<Value>,
+    images: Vec<&'a TextureImage>,
+    image_views: Vec<usize>,
+    samplers: Vec<TextureSampler>,
+    textures: Vec<(usize, Option<usize>)>,
+}
+
+impl<'a> MaterialTable<'a> {
+    fn push(&mut self, bin: &mut BinBuilder, mat: &'a MaterialPbr) -> usize {
+        let mut pbr = json!({
+            "baseColorFactor": mat.base_color,
+            "metallicFactor": mat.metallic,
+            "roughnessFactor": mat.roughness
+        });
+        if let Some(image) = &mat.base_color_texture {
+            pbr["baseColorTexture"] = json!({ "index": self.texture(bin, image) });
+        }
+        if let Some(image) = &mat.metallic_roughness_texture {
+            pbr["metallicRoughnessTexture"] = json!({ "index": self.texture(bin, image) });
+        }
+        let mut material = json!({ "name": mat.name, "pbrMetallicRoughness": pbr });
+        if let Some(image) = &mat.normal_texture {
+            material["normalTexture"] = json!({ "index": self.texture(bin, image) });
+        }
+        if let Some(image) = &mat.occlusion_texture {
+            material["occlusionTexture"] = json!({ "index": self.texture(bin, image) });
+        }
+        match mat.alpha_mode {
+            AlphaMode::Opaque => {}
+            AlphaMode::Mask => {
+                material["alphaMode"] = json!("MASK");
+                if let Some(cutoff) = mat.alpha_cutoff {
+                    material["alphaCutoff"] = json!(cutoff);
+                }
+            }
+            AlphaMode::Blend => material["alphaMode"] = json!("BLEND"),
+        }
+        if mat.double_sided {
+            material["doubleSided"] = json!(true);
+        }
+        self.push_json(material)
+    }
+
+    fn push_json(&mut self, material: Value) -> usize {
+        self.materials.push(material);
+        self.materials.len() - 1
+    }
+
+    fn texture(&mut self, bin: &mut BinBuilder, image: &'a TextureImage) -> usize {
+        let source = match self
+            .images
+            .iter()
+            .position(|i| i.mime_type == image.mime_type && i.bytes == image.bytes)
+        {
+            Some(index) => index,
+            None => {
+                self.image_views.push(bin.push_bytes(&image.bytes));
+                self.images.push(image);
+                self.images.len() - 1
+            }
+        };
+        let sampler = (image.sampler != TextureSampler::default()).then(|| {
+            self.samplers
+                .iter()
+                .position(|s| *s == image.sampler)
+                .unwrap_or_else(|| {
+                    self.samplers.push(image.sampler);
+                    self.samplers.len() - 1
+                })
+        });
+        let key = (source, sampler);
+        self.textures.iter().position(|t| *t == key).unwrap_or_else(|| {
+            self.textures.push(key);
+            self.textures.len() - 1
+        })
+    }
+
+    fn write_into(self, gltf: &mut Value) {
+        gltf["materials"] = json!(self.materials);
+        if self.textures.is_empty() {
+            return;
+        }
+        gltf["images"] = self
+            .images
+            .iter()
+            .zip(&self.image_views)
+            .map(|(image, view)| json!({ "bufferView": view, "mimeType": image.mime_type }))
+            .collect();
+        gltf["textures"] = self
+            .textures
+            .iter()
+            .map(|&(source, sampler)| match sampler {
+                Some(sampler) => json!({ "sampler": sampler, "source": source }),
+                None => json!({ "source": source }),
+            })
+            .collect();
+        if !self.samplers.is_empty() {
+            gltf["samplers"] = self
+                .samplers
+                .iter()
+                .map(|s| {
+                    let mut sampler = json!({ "wrapS": s.wrap_s, "wrapT": s.wrap_t });
+                    if let Some(filter) = s.mag_filter {
+                        sampler["magFilter"] = json!(filter);
+                    }
+                    if let Some(filter) = s.min_filter {
+                        sampler["minFilter"] = json!(filter);
+                    }
+                    sampler
+                })
+                .collect();
+        }
+    }
+}
+
 /// Export `rig` + optional baked `clip` to a self-contained glTF 2.0 `.glb` binary.
 /// Automatically converts Z-up -> glTF RH Y-up and enforces quaternion hemisphere continuity.
 pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, String> {
     let mut bin = BinBuilder::new();
     let mut nodes: Vec<Value> = Vec::new();
     let mut meshes: Vec<Value> = Vec::new();
-    let mut materials: Vec<Value> = Vec::new();
+    let mut materials = MaterialTable::default();
     let mut root_children: Vec<usize> = Vec::new();
 
     // Node 0: assembly root
@@ -297,15 +432,7 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
             let nrm_acc = bin.push_vec3_f32(&nrm_data, Some(34962), false);
             let idx_acc = bin.push_indices_u32(&mesh.indices);
 
-            let mat_idx = materials.len();
-            materials.push(json!({
-                "name": mesh.material.name,
-                "pbrMetallicRoughness": {
-                    "baseColorFactor": mesh.material.base_color,
-                    "metallicFactor": mesh.material.metallic,
-                    "roughnessFactor": mesh.material.roughness
-                }
-            }));
+            let mat_idx = materials.push(&mut bin, &mesh.material);
 
             let mesh_idx = meshes.len();
             let mut attributes = json!({ "POSITION": pos_acc, "NORMAL": nrm_acc });
@@ -387,15 +514,7 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
         let wgt_acc = bin.push_float_vectors(&sm.weights, Some(34962));
         let idx_acc = bin.push_indices_u32(&sm.mesh.indices);
 
-        let mat_idx = materials.len();
-        materials.push(json!({
-            "name": sm.mesh.material.name,
-            "pbrMetallicRoughness": {
-                "baseColorFactor": sm.mesh.material.base_color,
-                "metallicFactor": sm.mesh.material.metallic,
-                "roughnessFactor": sm.mesh.material.roughness
-            }
-        }));
+        let mat_idx = materials.push(&mut bin, &sm.mesh.material);
 
         let mesh_idx = meshes.len();
         let mut attributes = json!({
@@ -469,8 +588,7 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
         let nrm_acc = bin.push_vec3_f32(&nrm_data, Some(34962), false);
         let idx_acc = bin.push_indices_u32(&cloth.triangles);
 
-        let mat_idx = materials.len();
-        materials.push(json!({
+        let mat_idx = materials.push_json(json!({
             "name": format!("{}_mat", cloth.name),
             "doubleSided": true,
             "pbrMetallicRoughness": {
@@ -594,15 +712,7 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
         let pos_acc = bin.push_vec3_f32(&pos_data, Some(34962), true);
         let nrm_acc = bin.push_vec3_f32(&nrm_data, Some(34962), false);
         let idx_acc = bin.push_indices_u32(&prop.mesh.indices);
-        let mat_idx = materials.len();
-        materials.push(json!({
-            "name": prop.mesh.material.name,
-            "pbrMetallicRoughness": {
-                "baseColorFactor": prop.mesh.material.base_color,
-                "metallicFactor": prop.mesh.material.metallic,
-                "roughnessFactor": prop.mesh.material.roughness
-            }
-        }));
+        let mat_idx = materials.push(&mut bin, &prop.mesh.material);
         let mesh_idx = meshes.len();
         let mut attributes = json!({ "POSITION": pos_acc, "NORMAL": nrm_acc });
         add_surface_attributes(&mut bin, &prop.mesh, &mut attributes)?;
@@ -804,11 +914,11 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
         "scenes": [{ "name": rig.name, "nodes": [0] }],
         "nodes": nodes,
         "meshes": meshes,
-        "materials": materials,
         "buffers": [{ "byteLength": bin.data.len() }],
         "bufferViews": bin.buffer_views,
         "accessors": bin.accessors
     });
+    materials.write_into(&mut gltf);
     if !skins.is_empty() {
         gltf["skins"] = json!(skins);
     }
