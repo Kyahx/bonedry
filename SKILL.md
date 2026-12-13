@@ -99,7 +99,7 @@ BoneDry shares Forma and Hullyeah's exact Z-up/glTF coordinate contract, `UCX_<p
    Pipe into `animate(...) | actuate(...)` / `ik_track(..., avoid_collisions=true)` / `explode(...)` / `turntable(...)` / `walk_cycle(...)` / `wind_sway(...)` / `policy_rollout("policy.bdpol.json", ...)` / `policy_blend("policy.bdpol.json", duration=4.0, blend=0.25, return_home=true)` / `transition(clip_a, clip_b, duration=0.25)` / `avoid_collisions(margin=0.004, mode="auto"|"solver"|"project", swept=true)` / `secondary_chain(...)` / `smooth(halflife=...)` / `lint(swept_collision=true)` and export both `preview.png` / `.telemetry.png` and target formats in the same `eval(out=[...])` call.
    - Tip: Use `loop_connect("name", a="l1", b="l2", at=(x,y,z))` with world pin coordinates for closed loops, and `actuate("j", from=0, to=360)` with `loop=true` (auto-enables `continuous=true`).
 5. **Inspect Visually & Iterate with `tx`:**
-   Read the 8-frame contact-sheet `.png` or 12-frame `.telemetry.png` to verify motion, framing, blend seams, and zero red collision highlights. Use `tx(action="checkpoint"|"rollback"|"undo"|"reset")` to explore variants in O(1) time.
+   Read the 8-frame contact-sheet `.png` or 12-frame `.telemetry.png` to verify motion, framing, blend seams, and zero red collision highlights. For small parts, `bonedry eval --focus hand_L [--focus-radius 0.15] --out hand.png script.bd`, `export(rig, clip, out=["hand.png"], focus="hand_L")` or the MCP `eval`/`export` arguments `focus`/`focus_radius` frame every `.png` tile on that bone and its children. Use `tx(action="checkpoint"|"rollback"|"undo"|"reset")` to explore variants in O(1) time.
 
 ## PufferLib Generic Rig RL Workflow
 

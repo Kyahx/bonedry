@@ -148,6 +148,9 @@ pub struct BoneDryEngine {
     /// When true alongside `strict`, lint warnings also fail evaluation with exit code 2.
     pub deny_warnings: bool,
     pub captured_outputs: Vec<ExportArtifact>,
+    /// Contact-sheet `.png` exports frame this bone (and its children), with an optional radius in
+    /// meters (`--focus`, `--focus-radius`, MCP `focus`/`focus_radius`). `export(focus=)` sets it per call.
+    pub png_focus: Option<(String, Option<f64>)>,
     /// `refine_skin()` outcomes of the script being evaluated.
     skin_refine_log: RefCell<Vec<SkinRefineSummary>>,
 }
@@ -199,6 +202,7 @@ impl BoneDryEngine {
             memory_only: cfg!(target_arch = "wasm32"),
             deny_warnings: false,
             captured_outputs: Vec::new(),
+            png_focus: None,
             skin_refine_log: RefCell::new(Vec::new()),
         }
     }
@@ -2815,6 +2819,19 @@ impl BoneDryEngine {
                 let out_list = get_kw(&call.args, "out")
                     .ok_or("export() requires out=[...]")?
                     .as_list()?;
+                let export_focus = match get_kw(&call.args, "focus").map(|v| v.as_str()).transpose()? {
+                    Some(b) => {
+                        if rig.link_id(b).is_none() {
+                            return Err(format!("export(focus=): unknown bone '{b}'"));
+                        }
+                        let r = get_kw(&call.args, "focus_radius")
+                            .map(|v| v.as_f64())
+                            .transpose()?
+                            .map(|r| r * sc);
+                        Some((b.to_string(), r))
+                    }
+                    None => None,
+                };
                 for ov in out_list {
                     let rel = ov.as_str()?;
                     let p = Path::new(rel);
@@ -2822,6 +2839,16 @@ impl BoneDryEngine {
                         Some(bd) if p.is_relative() => bd.join(p),
                         _ => p.to_path_buf(),
                     };
+                    if let Some(art) = self.focused_png_with(
+                        export_focus.as_ref().or(self.png_focus.as_ref()),
+                        &rig,
+                        clip_opt.as_ref(),
+                        Some(&lint_rep),
+                        &full,
+                    ) {
+                        pending_artifacts.push(art);
+                        continue;
+                    }
                     if full.to_string_lossy().ends_with(".telemetry.png") {
                         if let (Some(c), Some(tel)) = (clip_opt.as_ref(), last_tel.as_ref().or(self.last_telemetry.as_ref())) {
                             let bytes = match tel {

@@ -262,3 +262,28 @@ fn mirror_clip_side_copy_uses_blender_side_names() {
     let r = track(&c, "upper_arm.R").rotations[0];
     assert!(r.angle_between(mirror_q(l)) < 1e-9);
 }
+
+#[test]
+fn focus_export_option_frames_the_bone() {
+    let mut engine = BoneDryEngine::new();
+    engine.memory_only = true;
+    engine
+        .eval_script(
+            &format!(r#"{RIG}c = rig | animate(name="w", duration=1.0, fps=10) | keyframe(time=0.0, link="spine", rot=(0, 0, 10))
+export(rig, c, out=["full.png"])
+export(rig, c, out=["foot.png"], focus="foot_L")"#),
+            true,
+            &[],
+            None,
+        )
+        .unwrap();
+    let arts = engine.take_captured_outputs();
+    let png = |n: &str| arts.iter().find(|a| a.path.ends_with(n)).unwrap().bytes.clone();
+    assert!(png("foot.png").starts_with(b"\x89PNG"));
+    assert_ne!(png("foot.png"), png("full.png"));
+    // Engine-level focus (CLI --focus, MCP focus=) applies to plain .png outputs
+    engine.png_focus = Some(("foot_L".into(), None));
+    engine.export_paths(&["foot2.png".into()], None).unwrap();
+    let arts2 = engine.take_captured_outputs();
+    assert_eq!(arts2[0].bytes, png("foot.png"));
+}
