@@ -46,6 +46,10 @@ pub struct FootLockWindow3D {
     pub fade: f64,
     /// Knee bend direction from the hip, in world axes (the IK pole); see [`DEFAULT_KNEE_POLE`].
     pub pole: Vec3,
+    /// Heel distance behind the ankle in meters; `None` = 0.035 m scaled by leg length.
+    pub heel_m: Option<f64>,
+    /// Reach margin below full leg extension in meters; `None` = 0.002 m scaled by leg length.
+    pub margin_m: Option<f64>,
 }
 
 /// Default knee pole: forward and slightly down from the hip (`+X` forward, human knee).
@@ -191,6 +195,8 @@ pub fn mirror_keyframes_3d(
             to: from + (p.to - p.from).max(0.0),
             fade: p.fade,
             pole: Vec3::new(p.pole.x, -p.pole.y, p.pole.z),
+            heel_m: p.heel_m,
+            margin_m: p.margin_m,
         });
     }
 }
@@ -690,7 +696,8 @@ pub fn generate_keyframe_clip_3d(
             let l1 = (h1_rest - h0_rest).length();
             let l2 = (s1_rest - s0_rest).length();
             let leg_scale = (l1 + l2) / FOOT_LOCK_REF_LEG_M;
-            let heel_f = lay(ankle0 - fwd * (HEEL_BACK_M * leg_scale)) + off;
+            let heel_back = lock.heel_m.unwrap_or(HEEL_BACK_M * leg_scale);
+            let heel_f = lay(ankle0 - fwd * heel_back) + off;
             let foot_flat = flat_q.mul(fk0[f_idx].rot).normalize();
             let toes_flat = toes_opt.map(|ti| flat_q.mul(fk0[ti].rot).normalize());
 
@@ -707,7 +714,7 @@ pub fn generate_keyframe_clip_3d(
             let cur_tilt = elev_deg(cur_tip - poses[f_idx].pos) - rest_elev;
 
             let hip_w = poses[thigh_idx].pos;
-            let reach = l1 + l2 - REACH_MARGIN_M * leg_scale;
+            let reach = l1 + l2 - lock.margin_m.unwrap_or(REACH_MARGIN_M * leg_scale);
 
             let (foot_w, toes_w, ankle_target) = if cur_tilt > 1e-3 {
                 // Heel-strike rocker: rock down about the heel
@@ -892,6 +899,8 @@ mod tests {
                 to: 0.9,
                 fade: 0.05,
                 pole: DEFAULT_KNEE_POLE,
+                heel_m: None,
+                margin_m: None,
             }],
             ..KeyframeSet3D::default()
         };
@@ -936,6 +945,8 @@ mod tests {
                 to: 0.5,
                 fade: 0.05,
                 pole: DEFAULT_KNEE_POLE,
+                heel_m: None,
+                margin_m: None,
             }],
             look_ats: Vec::new(),
             rotation_constraints: vec![RotationConstraint3D::Spread {

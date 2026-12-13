@@ -1596,6 +1596,14 @@ impl BoneDryEngine {
                     if pole.length_sq() < 1e-12 {
                         return Err("foot_lock(pole=) must be a non-zero direction".into());
                     }
+                    let length = |k: &str| -> Result<Option<f64>, String> {
+                        match get_kw(&call.args, k).map(|v| v.as_f64()).transpose()? {
+                            Some(v) if !(v.is_finite() && v >= 0.0) => {
+                                Err(format!("foot_lock({k}=) must be a length >= 0"))
+                            }
+                            v => Ok(v.map(|m| m * sc)),
+                        }
+                    };
                     keyframes.foot_locks.push(FootLockWindow3D {
                         foot_link,
                         toes_link,
@@ -1603,6 +1611,8 @@ impl BoneDryEngine {
                         to,
                         fade,
                         pole,
+                        heel_m: length("heel")?,
+                        margin_m: length("margin")?,
                     });
                     return Ok(RuntimeVal::ClipBuilder {
                         rig,

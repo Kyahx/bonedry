@@ -287,3 +287,34 @@ export(rig, c, out=["foot.png"], focus="foot_L")"#),
     let arts2 = engine.take_captured_outputs();
     assert_eq!(arts2[0].bytes, png("foot.png"));
 }
+
+#[test]
+fn foot_lock_heel_and_margin_default_to_leg_scaled_values() {
+    // Leg = thigh 0.42048 + shin 0.42048 m; defaults are 0.035 / 0.002 m scaled by leg / 0.84 m
+    let leg = 2.0 * (0.02f64 * 0.02 + 0.42 * 0.42).sqrt();
+    let k = leg / 0.84;
+    let body = |extra: &str| {
+        format!(
+            r#"c = rig | animate(name="w", duration=1.0, fps=20, loop=true, speed=0.6)
+  | keyframe(time=0.0, link="thigh_L", rot=(0, -20, 0)) | keyframe(time=0.5, link="thigh_L", rot=(0, 15, 0))
+  | keyframe(time=0.0, link="foot_L", rot=(0, 10, 0)) | keyframe(time=0.5, link="foot_L", rot=(0, -15, 0))
+  | foot_lock(bone="foot_L", from=0.0, to=0.5{extra})"#
+        )
+    };
+    let (_, dflt) = eval(&body("")).unwrap();
+    let (_, explicit) = eval(&body(&format!(", heel={}, margin={}", 0.035 * k, 0.002 * k))).unwrap();
+    let (_, other) = eval(&body(", heel=0.08, margin=0.03")).unwrap();
+    let mut max_diff = 0.0f64;
+    for (a, b) in dflt.link_tracks.iter().zip(&explicit.link_tracks) {
+        for (qa, qb) in a.rotations.iter().zip(&b.rotations) {
+            assert!(qa.angle_between(*qb) < 1e-9, "{}", a.link_name);
+        }
+    }
+    for (a, b) in dflt.link_tracks.iter().zip(&other.link_tracks) {
+        for (qa, qb) in a.rotations.iter().zip(&b.rotations) {
+            max_diff = max_diff.max(qa.angle_between(*qb));
+        }
+    }
+    assert!(max_diff > 1e-3, "heel=/margin= must take effect");
+    assert!(eval(&body(", heel=-1")).err().unwrap_or_default().contains("length >= 0"));
+}

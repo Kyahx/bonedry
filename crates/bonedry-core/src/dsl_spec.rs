@@ -263,7 +263,7 @@ Combat, Layering, Traversal & Cleanliness:
 3D Keyframes (deltas from rest in the rest pose's world axes, deg/m; resolved when the clip ends):
   animate(name="walk", duration=1.6, loop=true, speed=0.5)            // speed = in-place travel; locked feet glide back
   keyframe(time=0.5, link="thigh_L", rot=(rx,ry,rz), twist=deg, offset=(x,y,z), ease="smoothstep"|"cubic"|"linear")
-  foot_lock(bone="foot_L", from=0.0, to=0.6, fade=0.06, pole=(0.6,0,-0.1))   // plant + heel-toe roll + leg IK
+  foot_lock(bone="foot_L", from=0.0, to=0.6, fade=0.06, pole=(0.6,0,-0.1), heel=0.035, margin=0.002)   // plant + heel-toe roll + leg IK; heel/margin default scale with leg length
   look_at(target=(x,y,z), weight=1.0, bone="head", axis=(1,0,0))      // one bone, local aim axis; no bone = spine/chest/head
   mirror_clip(from="_L", to="_R", shift=0.5)                           // copy one side's keys onto the other (.L, -l, left...)
   rotation_constraint("c", source="forearm_L", link="elbow_fix_L", ratio=0.5, mode="follow"|"share")
