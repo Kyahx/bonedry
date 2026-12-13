@@ -194,13 +194,31 @@ fn skin_matrices(skinned: &SkinnedMesh, bone_world_tfs: &[Transform]) -> Vec<Tra
         .collect()
 }
 
-/// Standard Linear Blend Skinning (LBS) evaluator (matches glTF / GPU vertex shaders).
-pub fn deform_lbs(skinned: &SkinnedMesh, bone_world_tfs: &[Transform]) -> Vec<Vec3> {
+fn morphed_base_positions<'a>(
+    skinned: &'a SkinnedMesh,
+    morph_weights: &[f32],
+) -> std::borrow::Cow<'a, [Vec3]> {
+    let mts = &skinned.mesh.morph_targets;
+    if mts.is_empty() || morph_weights.iter().all(|&w| w.abs() <= 1e-6) {
+        return std::borrow::Cow::Borrowed(&skinned.mesh.positions);
+    }
+    let mut pos = skinned.mesh.positions.clone();
+    for (mt, &w) in mts.iter().zip(morph_weights.iter()) {
+        let wf = w as f64;
+        if wf.abs() <= 1e-6 || mt.position_deltas.len() != pos.len() {
+            continue;
+        }
+        for (p, &d) in pos.iter_mut().zip(mt.position_deltas.iter()) {
+            *p += d * wf;
+        }
+    }
+    std::borrow::Cow::Owned(pos)
+}
+
+fn deform_lbs_pts(skinned: &SkinnedMesh, base_pos: &[Vec3], bone_world_tfs: &[Transform]) -> Vec<Vec3> {
     let mats = skin_matrices(skinned, bone_world_tfs);
-    let n = skinned.mesh.positions.len();
-    let mut out = Vec::with_capacity(n);
-    for vi in 0..n {
-        let p = skinned.mesh.positions[vi];
+    let mut out = Vec::with_capacity(base_pos.len());
+    for (vi, &p) in base_pos.iter().enumerate() {
         let mut acc = Vec3::ZERO;
         for k in 0..4 {
             let w = skinned.weights[vi][k] as f64;
@@ -214,8 +232,12 @@ pub fn deform_lbs(skinned: &SkinnedMesh, bone_world_tfs: &[Transform]) -> Vec<Ve
     out
 }
 
-/// Dual Quaternion Skinning (DQS) evaluator with shortest-arc hemisphere alignment.
-pub fn deform_dqs(skinned: &SkinnedMesh, bone_world_tfs: &[Transform]) -> Vec<Vec3> {
+/// Standard Linear Blend Skinning (LBS) evaluator (matches glTF / GPU vertex shaders).
+pub fn deform_lbs(skinned: &SkinnedMesh, bone_world_tfs: &[Transform]) -> Vec<Vec3> {
+    deform_lbs_pts(skinned, &skinned.mesh.positions, bone_world_tfs)
+}
+
+fn deform_dqs_pts(skinned: &SkinnedMesh, base_pos: &[Vec3], bone_world_tfs: &[Transform]) -> Vec<Vec3> {
     let mats = skin_matrices(skinned, bone_world_tfs);
     // Convert rigid transform (R, t) to unit dual quaternion (q_r, q_d = 0.5 * [t, 0] * q_r)
     let dqs: Vec<(Quat, Quat)> = mats
@@ -229,10 +251,8 @@ pub fn deform_dqs(skinned: &SkinnedMesh, bone_world_tfs: &[Transform]) -> Vec<Ve
         })
         .collect();
 
-    let n = skinned.mesh.positions.len();
-    let mut out = Vec::with_capacity(n);
-    for vi in 0..n {
-        let p = skinned.mesh.positions[vi];
+    let mut out = Vec::with_capacity(base_pos.len());
+    for (vi, &p) in base_pos.iter().enumerate() {
         let mut br = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
         let mut bd = Quat::from_xyzw(0.0, 0.0, 0.0, 0.0);
         let ref_q = dqs[skinned.joints[vi][0] as usize].0;
@@ -263,16 +283,17 @@ pub fn deform_dqs(skinned: &SkinnedMesh, bone_world_tfs: &[Transform]) -> Vec<Ve
     out
 }
 
-/// Le & Hodgins (SIGGRAPH 2016) Optimized Centers of Rotation (CoR) skinning runtime evaluator.
-/// Eliminates BOTH LBS candy-wrapper twist collapse AND DQS joint bulging.
-pub fn deform_cor(skinned: &SkinnedMesh, bone_world_tfs: &[Transform]) -> Vec<Vec3> {
-    let mats = skin_matrices(skinned, bone_world_tfs);
-    let n = skinned.mesh.positions.len();
-    let centers = skinned.cor_centers.as_deref();
-    let mut out = Vec::with_capacity(n);
+/// Dual Quaternion Skinning (DQS) evaluator with shortest-arc hemisphere alignment.
+pub fn deform_dqs(skinned: &SkinnedMesh, bone_world_tfs: &[Transform]) -> Vec<Vec3> {
+    deform_dqs_pts(skinned, &skinned.mesh.positions, bone_world_tfs)
+}
 
-    for vi in 0..n {
-        let p = skinned.mesh.positions[vi];
+fn deform_cor_pts(skinned: &SkinnedMesh, base_pos: &[Vec3], bone_world_tfs: &[Transform]) -> Vec<Vec3> {
+    let mats = skin_matrices(skinned, bone_world_tfs);
+    let centers = skinned.cor_centers.as_deref();
+    let mut out = Vec::with_capacity(base_pos.len());
+
+    for (vi, &p) in base_pos.iter().enumerate() {
         let p_star = centers.and_then(|c| c.get(vi).copied()).unwrap_or(p);
 
         // 1. Hemisphere-aligned QLERP blended rotation q_p
@@ -304,11 +325,27 @@ pub fn deform_cor(skinned: &SkinnedMesh, bone_world_tfs: &[Transform]) -> Vec<Ve
     out
 }
 
+/// Le & Hodgins (SIGGRAPH 2016) Optimized Centers of Rotation (CoR) skinning runtime evaluator.
+/// Eliminates BOTH LBS candy-wrapper twist collapse AND DQS joint bulging.
+pub fn deform_cor(skinned: &SkinnedMesh, bone_world_tfs: &[Transform]) -> Vec<Vec3> {
+    deform_cor_pts(skinned, &skinned.mesh.positions, bone_world_tfs)
+}
+
+/// Dispatch deformation using `skinned.deform_mode` (`Cor`, `Dqs`, or `Lbs`) with active morph weights.
+pub fn deform_skinned_mesh_with_morphs(
+    skinned: &SkinnedMesh,
+    bone_world_tfs: &[Transform],
+    morph_weights: &[f32],
+) -> Vec<Vec3> {
+    let base_pos = morphed_base_positions(skinned, morph_weights);
+    match skinned.deform_mode {
+        DeformMode::Cor => deform_cor_pts(skinned, &base_pos, bone_world_tfs),
+        DeformMode::Dqs => deform_dqs_pts(skinned, &base_pos, bone_world_tfs),
+        DeformMode::Lbs => deform_lbs_pts(skinned, &base_pos, bone_world_tfs),
+    }
+}
+
 /// Dispatch deformation using `skinned.deform_mode` (`Cor`, `Dqs`, or `Lbs`).
 pub fn deform_skinned_mesh(skinned: &SkinnedMesh, bone_world_tfs: &[Transform]) -> Vec<Vec3> {
-    match skinned.deform_mode {
-        DeformMode::Cor => deform_cor(skinned, bone_world_tfs),
-        DeformMode::Dqs => deform_dqs(skinned, bone_world_tfs),
-        DeformMode::Lbs => deform_lbs(skinned, bone_world_tfs),
-    }
+    deform_skinned_mesh_with_morphs(skinned, bone_world_tfs, &[])
 }

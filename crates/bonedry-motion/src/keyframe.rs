@@ -5,12 +5,13 @@
 
 use crate::procedural::EaseMode;
 use bonedry_core::{
-    side_and_flip, Clip, Joint, JointKind, LinkId, LinkTrack, Quat, RigGraph, Side, Transform, Vec3,
+    side_and_flip, Clip, Joint, JointKind, LinkId, LinkTrack, MorphTrack, Quat, RigGraph, Side,
+    Transform, Vec3,
 };
 use bonedry_solve::solve_two_bone_ik;
 
-/// What a 3D keyframe drives. Only bone keys exist today; other channel kinds (e.g. morph weights)
-/// are added as new variants, so solvers must skip variants they do not handle.
+/// What a 3D keyframe drives: a bone delta or a morph target weight. Solvers skip variants they
+/// do not handle.
 #[derive(Debug, Clone)]
 pub enum KeyframeChannel3D {
     /// Bone delta from rest, in the rest pose's world-aligned axes (`+X` forward, `+Y` left, `+Z` up);
@@ -24,6 +25,8 @@ pub enum KeyframeChannel3D {
         /// Translation offset `(x, y, z)` in meters.
         offset_m: Option<Vec3>,
     },
+    /// Weight of the sculpted morph target `target` (`keyframe(morph=, weight=)`), on every mesh that has it.
+    Morph { target: String, weight: f64 },
 }
 
 /// One 3D keyframe at `time` seconds; `ease` shapes the segment that ends at this key.
@@ -112,6 +115,16 @@ pub struct KeyframeSet3D {
 }
 
 impl KeyframeSet3D {
+    /// `true` when a bone key, foot-lock window, look-at or rotation constraint is pending
+    /// (work that makes the bone motion); morph weight keys alone do not count.
+    #[must_use]
+    pub fn has_bone_work(&self) -> bool {
+        self.keys.iter().any(|k| matches!(k.channel, KeyframeChannel3D::Bone { .. }))
+            || !self.foot_locks.is_empty()
+            || !self.look_ats.is_empty()
+            || !self.rotation_constraints.is_empty()
+    }
+
     /// `true` when no keyframe, foot-lock window, look-at or rotation constraint is pending.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -155,7 +168,10 @@ pub fn mirror_keyframes_3d(
             rot_deg,
             twist_deg,
             offset_m,
-        } = &k.channel;
+        } = &k.channel
+        else {
+            continue;
+        };
         let Some(dst) = map_name(&rig.links[link.0].name) else {
             continue;
         };
@@ -479,7 +495,10 @@ pub fn generate_keyframe_clip_3d(
             rot_deg,
             twist_deg,
             offset_m,
-        } = &k.channel;
+        } = &k.channel
+        else {
+            continue;
+        };
         if link.0 >= n_links {
             continue;
         }
@@ -824,7 +843,50 @@ pub fn generate_keyframe_clip_3d(
                 .push((rig.joints[ji].name.clone(), ov));
         }
     }
+    apply_morph_keys_3d(&mut clip, set);
     clip
+}
+
+/// Sample the `keyframe(morph=)` keys of `set` at every frame of `clip` into `clip.morph_tracks`
+/// (one track per target, replacing a track of the same name), with the same easing and loop wrap as
+/// bone keys. Safe to call again after a stage re-times the clip.
+pub fn apply_morph_keys_3d(clip: &mut Clip, set: &KeyframeSet3D) {
+    let mut grouped: std::collections::BTreeMap<&str, Vec<(f64, f64, EaseMode)>> =
+        std::collections::BTreeMap::new();
+    for k in &set.keys {
+        if let KeyframeChannel3D::Morph { target, weight } = &k.channel {
+            grouped.entry(target.as_str()).or_default().push((k.time, *weight, k.ease));
+        }
+    }
+    if grouped.is_empty() || clip.times.is_empty() {
+        return;
+    }
+    for e in &set.unknown_eases {
+        if !clip.unknown_eases.contains(e) {
+            clip.unknown_eases.push(e.clone());
+        }
+    }
+    let n_frames = clip.times.len();
+    for (target, mut ch) in grouped {
+        ch.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut weights: Vec<f32> = clip
+            .times
+            .iter()
+            .map(|&t| sample_channel(&ch, t, clip.duration, clip.looped, 0.0, |a, b, u| a + (b - a) * u) as f32)
+            .collect();
+        // Exact periodic loop seam
+        if clip.looped && n_frames >= 2 {
+            weights[n_frames - 1] = weights[0];
+        }
+        if let Some(tr) = clip.morph_tracks.iter_mut().find(|tr| tr.target_name == target) {
+            tr.weights = weights;
+        } else {
+            clip.morph_tracks.push(MorphTrack {
+                target_name: target.to_string(),
+                weights,
+            });
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1005,7 +1067,9 @@ mod tests {
         };
         mirror_keyframes_3d(&rig, &mut set, Side::Left, 0.0, 1.0, false);
         assert_eq!(set.keys.len(), 2);
-        let KeyframeChannel3D::Bone { twist_deg, .. } = set.keys[1].channel;
+        let KeyframeChannel3D::Bone { twist_deg, .. } = set.keys[1].channel else {
+            panic!("expected a bone key");
+        };
         assert_eq!(twist_deg, Some(-50.0));
 
         let clip = generate_keyframe_clip_3d(&rig, "twist_clamp", 0.5, 10.0, false, &set);

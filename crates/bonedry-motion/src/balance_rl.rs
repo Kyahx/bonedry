@@ -939,6 +939,7 @@ pub fn rollout_balance_policy(
         times,
         link_tracks: tracks,
         joint_tracks: Vec::new(),
+        morph_tracks: Vec::new(),
         cloth_tracks: Vec::new(),
         groom_tracks: Vec::new(),
         is_stylized_stepped: false,

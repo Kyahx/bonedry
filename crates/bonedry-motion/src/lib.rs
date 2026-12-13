@@ -64,7 +64,7 @@ pub use rig_rl::{
 
 pub use inertialize::{transition_inertial_quintic, QuinticInertializer};
 pub use keyframe::{
-    apply_look_at_bone_3d, generate_keyframe_clip_3d, mirror_keyframes_3d, FootLockWindow3D,
+    apply_look_at_bone_3d, apply_morph_keys_3d, generate_keyframe_clip_3d, mirror_keyframes_3d, FootLockWindow3D,
     Keyframe3DSpec, KeyframeChannel3D, KeyframeSet3D, LookAtBone3D, RotationConstraint3D,
     DEFAULT_KNEE_POLE, FOOT_LOCK_REF_LEG_M,
 };
