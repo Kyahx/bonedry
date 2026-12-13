@@ -1131,7 +1131,7 @@ pub(crate) fn eval_call_2d(
                         fps,
                         looped,
                         actuates: Vec::new(),
-                        kf: crate::engine::KeyframeClipState::default(),
+                        keyframes: bonedry_motion::KeyframeSet3D::default(),
                         clip: clip3,
                         lint_cfg: lc,
                     })

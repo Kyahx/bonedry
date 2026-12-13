@@ -5,7 +5,8 @@ use bonedry_core::{
     LintSeverity, RigGraph,
 };
 pub use usda::{
-    emit_layered_usda, emit_usda, LayeredUsdaExporter, UsdExportOptions, UsdaExporter,
+    emit_layered_usda, emit_usda, usd_loss_report, usd_loss_report_artifact, LayeredUsdaExporter,
+    UsdExportOptions, UsdLossEntry, UsdLossReport, UsdaExporter,
 };
 
 /// Validates OpenUSD schema readiness (valid prim identifier characters, unit quaternions, finite inertia).

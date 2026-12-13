@@ -8,6 +8,7 @@ pub mod gamedev;
 pub mod math;
 pub mod mesh;
 pub mod rig;
+pub mod side;
 pub mod tx;
 
 pub use addon::{
@@ -19,7 +20,7 @@ pub use cloth::{
     ClothGarment3D, ClothMaterial, ClothPin3D, ClothTrack3D, GroomCurves3D, GroomTrack3D,
 };
 pub use gamedev::{
-    AnimEvent, EquippedProp2D, EquippedProp3D, FacialTrack, HitboxKind, HitboxWindow2D,
+    AnimEvent, EquippedProp2D, EquippedProp3D, FacialTrack, HitboxKind, HitboxWindow2D, FACIAL_CHANNELS,
     HitboxWindow3D, RootMotionMode, SlotSwap2D, SmearArc2D, SmearArc3D, Socket2D, Socket3D,
     StateMachineSpec, StateNodeSpec, StateTransitionSpec,
 };
@@ -31,9 +32,13 @@ pub use d2::{
     TransformConstraint2D, Vec2,
 };
 pub use math::{Aabb, DMat, Mat3, Quat, ThinSvd, Transform, Vec3};
-pub use mesh::{Axis, MaterialPbr, MorphTarget, TriMesh};
+pub use mesh::{
+    AlphaMode, Axis, MaterialGroup, MaterialPbr, MorphTarget, TextureImage, TextureSampler,
+    TriMesh,
+};
 pub use rig::{
     ActuatorSpec, DeformMode, EqualityConstraint, Joint, JointId, JointKind, Link, LinkId,
     MassProperties, PistonSpec, RigGraph, SkinBinding, SkinnedMesh, TendonSpec,
 };
+pub use side::{flip_side_name, side_and_flip, Side};
 pub use tx::{SceneDomain, SceneState, TxStore};

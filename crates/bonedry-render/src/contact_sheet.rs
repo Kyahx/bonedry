@@ -4,6 +4,11 @@ use bonedry_bind::deform_skinned_mesh_with_morphs;
 use bonedry_core::{Clip, LinkId, LintReport, RigGraph, Transform, TriMesh, Vec3};
 use std::collections::HashSet;
 
+/// Smallest automatic `--focus` framing radius, as a share of the rig's framing radius.
+const FOCUS_MIN_SHARE: f64 = 0.18;
+/// Lateral offset (share of the rig's framing radius) past which a focus bone is framed from its own side.
+const FOCUS_SIDE_SHARE: f64 = 0.05;
+
 #[derive(Debug, Clone)]
 pub struct ContactSheetConfig {
     pub tile_width: usize,
@@ -15,9 +20,9 @@ pub struct ContactSheetConfig {
     pub draw_chrome: bool,
     pub draw_bones: bool,
     pub draw_ground_grid: bool,
-    /// Optional link name to zoom each tile onto (`--focus <bone>` / `BONEDRY_RENDER_FOCUS`).
+    /// Optional link name to frame every tile on, with its children (`--focus <bone>`, `export(focus=)`).
     pub focus_link: Option<String>,
-    /// Optional framing radius in meters when `focus_link` is set (`BONEDRY_RENDER_FOCUS_RADIUS`).
+    /// Optional framing radius in meters when `focus_link` is set; kept within 5%..500% of the rig's radius.
     pub focus_radius_m: Option<f64>,
 }
 
@@ -39,19 +44,6 @@ impl Default for ContactSheetConfig {
         };
         #[cfg(not(target_arch = "wasm32"))]
         {
-            if let Ok(val) = std::env::var("BONEDRY_RENDER_FOCUS") {
-                let t = val.trim();
-                if !t.is_empty() {
-                    cfg.focus_link = Some(t.to_string());
-                }
-            }
-            if let Ok(val) = std::env::var("BONEDRY_RENDER_FOCUS_RADIUS") {
-                if let Ok(r) = val.parse::<f64>() {
-                    if r.is_finite() && r > 0.01 {
-                        cfg.focus_radius_m = Some(r.clamp(0.05, 5.0));
-                    }
-                }
-            }
             if let Ok(val) = std::env::var("BONEDRY_RENDER_TILE") {
                 if let Some((w, h)) = val.split_once('x') {
                     if let (Ok(pw), Ok(ph)) = (w.parse::<usize>(), h.parse::<usize>()) {
@@ -173,12 +165,14 @@ pub fn render_contact_sheet_png(
                 }
             }
             let fc = if fbb.is_empty() { center } else { fbb.center() };
-            let fr = cfg
-                .focus_radius_m
-                .unwrap_or_else(|| (0.5 * fbb.diagonal()).max(0.18));
+            // Shares of the whole rig's framing radius, so cranes and fingers frame alike
+            let fr = cfg.focus_radius_m.map_or_else(
+                || (0.5 * fbb.diagonal()).max(FOCUS_MIN_SHARE * radius),
+                |r| r.clamp(0.05 * radius, 5.0 * radius),
+            );
             let fdist = fr / (0.5 * fov_deg.to_radians()).tan() * 1.25;
             // Frame lateral focus bones from the matching side (+Y for left, -Y for right) so torso never occludes them
-            let lat_sign = if fc.y > center.y + 0.05 { 1.0 } else { -1.0 };
+            let lat_sign = if fc.y > center.y + FOCUS_SIDE_SHARE * radius { 1.0 } else { -1.0 };
             let focus_dir = Vec3::new(0.68, 0.62 * lat_sign, 0.36).normalize_or_zero();
             let feye = fc + focus_dir * fdist;
             let show_g = cfg.draw_ground_grid && (fc.z - swept_bb.min.z) <= fr * 1.5;
@@ -270,10 +264,8 @@ pub fn render_contact_sheet_png(
         }
         // Rasterize deformed organic skinned meshes (CoR / DQS / LBS)
         for (si, sm) in rig.skinned_meshes.iter().enumerate() {
-            // Apply active sculpted morph target weights before skinning deformation
-            let mw = clip
-                .map(|c| c.sample_morph_weights(&sm.mesh, t))
-                .unwrap_or_default();
+            // Blend in sculpted morph target weights before skinning
+            let mw = clip.map(|c| c.sample_morph_weights(&sm.mesh, t)).unwrap_or_default();
             let deformed_pos = deform_skinned_mesh_with_morphs(sm, &poses, &mw);
             let mut deformed_mesh = TriMesh::new(sm.name.clone(), deformed_pos, sm.mesh.indices.clone());
             deformed_mesh.material = sm.mesh.material.clone();
@@ -563,5 +555,15 @@ mod tests {
         };
         let png = render_contact_sheet_png(&rig, None, None, &cfg);
         assert!(png.starts_with(b"\x89PNG"));
+        let full = render_contact_sheet_png(
+            &rig,
+            None,
+            None,
+            &ContactSheetConfig {
+                focus_link: None,
+                ..cfg.clone()
+            },
+        );
+        assert_ne!(png, full, "focus must change the framing");
     }
 }

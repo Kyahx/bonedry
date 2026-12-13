@@ -237,7 +237,6 @@ fn overgrowth_walk_cycle_zero_foot_slide_and_gltf_skins_export() {
         bounce_m: 0.03,
         arm_swing_rad: 0.40,
         secondary_halflife: 0.08,
-        ..StrideWheelConfig::default()
     };
     let clip = generate_walk_cycle(&rig, "walk", 60.0, &cfg);
 
@@ -308,89 +307,4 @@ walk = animate(hero, fps=30, loop=true, name="walk")
     let out = engine.eval_script(script, false, &[], None).expect("biped DSL eval failed");
     assert!(out.links >= 14);
     assert!(out.clip_frames.unwrap_or(0) >= 20);
-}
-
-#[test]
-fn dsl_mirror_bones_nocollide_limits_attach_and_clip_bake_twist_bones() {
-    let script = r#"
-units("m")
-prop_asm = assembly() | part_box("prop", size=(0.04, 0.04, 0.04), at=(0.08, 0.62, 0.92))
-rig = skeleton("hand_demo")
-  | bone("hips", head=(0, 0, 0.9), tail=(0, 0, 1.1))
-  | bone("upperChest", parent="hips", head=(0, 0, 1.1), tail=(0, 0, 1.4))
-  | bone("leftShoulder", parent="upperChest", head=(0, 0.08, 1.4), tail=(0, 0.20, 1.4))
-  | bone("leftUpperArm", parent="leftShoulder", head=(0, 0.20, 1.4), tail=(0, 0.42, 1.25))
-  | bone("leftLowerArm", parent="leftUpperArm", head=(0, 0.42, 1.25), tail=(0.05, 0.56, 1.0))
-  | bone("leftHand", parent="leftLowerArm", head=(0.05, 0.56, 1.0), tail=(0.08, 0.62, 0.92))
-  | bone("leftIndexProximal", parent="leftHand", head=(0.09, 0.63, 0.88), tail=(0.11, 0.65, 0.84))
-  | limits("leftUpperArm", cone=95, twist=(-80, 80))
-  | limits("leftLowerArm", twist=(-85, 85))
-  | nocollide("leftHand")
-  | mirror_bones(from="left", to="right")
-  | attach_mesh(bone="leftHand", mesh="prop_asm", world=true)
-
-clip = rig | animate(name="twist_wave", duration=1.0, fps=10, loop=true)
-  | actuate("j_leftLowerArm", from=-15, to=15, ease="smoothstep")
-  | bake_twist_bones(limb="leftLowerArm", count=2)
-  | bake_twist_bones(limb="rightLowerArm", count=2)
-  | lint(swept_collision=false, foot_slide=false, skin_collapse=false, loop_closure=true)
-"#;
-    let mut engine = BoneDryEngine::new();
-    let out = engine
-        .eval_script(script, false, &[], None)
-        .expect("mirror/limits/attach/twist DSL failed");
-    // 2 midline + 5 left + 5 right + 4 baked twist bones = 16 links
-    assert_eq!(out.links, 16, "links={}", out.links);
-}
-
-#[test]
-fn dsl_keyframe_pin_mirror_and_follow_evaluation() {
-    let script = r#"
-units("m")
-hero = biped_rig("hero", res=24, stiffness=0.5, cor=true, mode="cor")
-walk = animate(hero, name="step", duration=0.8, fps=20, loop=true)
-  | key(t=0.0, bone="pelvis", move=(0, 0, -0.02), rot=(0, 6, 0), ease="smoothstep")
-  | key(t=0.4, bone="pelvis", move=(0, 0, 0.02), rot=(0, 4, 0), ease="smoothstep")
-  | key(t=0.0, bone="upper_arm_L", rot=(-20, 0, 0), twist=15, ease="smoothstep")
-  | pin("foot_L", t0=0.0, t1=0.4, fade=0.05, speed=0.8)
-  | mirror_keys(from="_L", to="_R", shift=0.5)
-  | spread(bones=["spine", "chest"])
-  | solve_keys(in_place_speed=0.8)
-  | lint(swept_collision=false, foot_slide=true, skin_collapse=true, loop_closure=true)
-"#;
-    let mut engine = BoneDryEngine::new();
-    let out = engine
-        .eval_script(script, true, &[], None)
-        .expect("keyframe/pin/mirror DSL failed");
-    assert!(out.links >= 14);
-    assert!(out.clip_frames.unwrap_or(0) >= 16);
-}
-
-#[test]
-fn dsl_morph_stroke_and_morph_key_evaluation() {
-    let script = r#"
-units("m")
-hero = biped_rig("morph_hero", res=24, stiffness=0.5, cor=true, mode="cor")
-  | morph(name="blink", at=(0.08, 0.03, 1.56), radius=0.08, delta=(0.0, 0.0, -0.02), mirror_y=true)
-  | morph(name="smile", at=(0.08, 0.04, 1.48), radius=0.08, delta=(-0.01, 0.01, 0.02), mirror_y=true)
-emote = animate(hero, duration=0.5, fps=10, loop=false, name="emote")
-  | morph_key(t=0.0, target="blink", weight=0.0)
-  | morph_key(t=0.2, target="blink", weight=1.0)
-  | morph_key(t=0.4, target="blink", weight=0.0)
-  | morph_key(t=0.25, target="smile", weight=0.8)
-"#;
-    let mut engine = BoneDryEngine::new();
-    let out = engine.eval_script(script, false, &[], None).expect("morph DSL eval failed");
-    assert_eq!(out.clip_frames, Some(6));
-    let state = &engine.store.current;
-    let rig = state.rig.as_ref().expect("rig");
-    assert_eq!(rig.skinned_meshes[0].mesh.morph_targets.len(), 2);
-    let clip = state.clips.get("emote").expect("emote clip");
-    assert_eq!(clip.morph_tracks.len(), 2);
-    let blink = clip
-        .morph_tracks
-        .iter()
-        .find(|t| t.target_name == "blink")
-        .expect("blink track");
-    assert!((blink.weights[2] - 1.0).abs() < 1e-4);
 }

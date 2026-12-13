@@ -38,13 +38,11 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "actuate",
     "actuate_2d",
     "additive_layer",
-    "aim",
     "aim_constraint",
     "animate",
     "animate_2d",
     "assembly",
     "assembly_2d",
-    "attach_mesh",
     "auto_inertia",
     "avoid_collisions",
     "avoid_collisions_2d",
@@ -77,7 +75,6 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "explode",
     "export",
     "extrude_3d",
-    "follow",
     "foot_lock",
     "gear_couple",
     "groom_curves",
@@ -98,10 +95,8 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "jump_arc",
     "jump_cycle",
     "jump_cycle_2d",
-    "key",
     "keyframe",
     "keyframe_2d",
-    "limits",
     "lint",
     "lint_2d",
     "lip_sync",
@@ -116,10 +111,7 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "loop_weld",
     "mirror_bones",
     "mirror_clip",
-    "mirror_keys",
-    "morph",
-    "morph_key",
-    "nocollide",
+    "morph_target",
     "pack_clips",
     "pair_scene",
     "part_biped",
@@ -135,7 +127,6 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "part_rect",
     "part_rounded_rect",
     "path_constraint",
-    "pin",
     "piston",
     "plant_2d",
     "policy_blend",
@@ -159,11 +150,11 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "root_motion",
     "rope_2d",
     "rope_3d",
+    "rotation_constraint",
     "run_cycle",
     "scale_rig",
     "secondary_chain",
     "secondary_chain_2d",
-    "share",
     "shutter",
     "simulate",
     "simulate_2d",
@@ -171,8 +162,6 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "skeleton_2d",
     "smooth",
     "socket",
-    "solve_keys",
-    "spread",
     "squash_stretch",
     "state_machine",
     "stepped",
@@ -264,14 +253,30 @@ pub const SPEC_GAMEDEV: &str = r#"# BoneDry-Pipe Gamedev Reference (3D & 2D poly
 Sockets, Weapons & Cloth:
   socket("weapon_R", parent="forearm_R", at=(x,y,z), rot=(rx,ry,rz))
   equip("sword"|"greatsword"|"axe"|"staff"|"shield"|"rifle"|"<custom_part>", socket="weapon_R", scale=1.0)
+  equip("<custom_part>", bone="head", keep_world=true)   // no socket; keep_world keeps the loaded part's world pose
   cloth_cape("cape", attach="chest", width_top=0.38, width_bottom=0.66, length=0.90, cols=6, rows=8, color=(r,g,b))
   cloth_skirt(...) | cloth_panel(...) | cloth_hair("hair", attach="head", width=0.14, length=0.40, cols=3, rows=6)
   cloth_sim(wind=(wx,wy,wz), gust=0.5, substeps=8, iterations=6, collide_body=true)
+
+Skeleton Anatomy:
+  bone("upper_arm_L", ..., swing=deg, twist=(lo,hi))   // ball-joint limits, as joint(type="ball")
+  mirror_bones(from="_L", to="_R")   // sides by Blender rules: _L .L -L L_ left
+  contact_exclude("hand_L", subtree=true) | animate(...) | bake_twist_bones(limb="forearm_L")
+  .nested.glb   // link nodes nested along the joint tree (default .glb is flat)
 
 Combat, Layering, Traversal & Cleanliness:
   idle_breathe(amp=1.0) | run_cycle(speed=3.2, stride=1.25) | swing_attack(arm="right"|"left", damage=30, radius=0.24)
   hit_react(dir=(-1,0,0), strength=1.0) | mirror_clip(name="...") | additive_layer(overlay, mask=["spine","chest","head","upper_arm_R","forearm_R"], weight=1.0)
   two_hand_grip(arm="left") | look_at(target=(x,y,z), weight=1.0) | foot_lock(thresh=0.05) | polish_motion(passes=4)
+
+3D Keyframes (deltas from rest in the rest pose's world axes, deg/m; resolved when the clip ends):
+  animate(name="walk", duration=1.6, loop=true, speed=0.5)            // speed = in-place travel; locked feet glide back
+  keyframe(time=0.5, link="thigh_L", rot=(rx,ry,rz), twist=deg, offset=(x,y,z), ease="smoothstep"|"cubic"|"linear")
+  foot_lock(bone="foot_L", from=0.0, to=0.6, fade=0.06, pole=(0.6,0,-0.1), heel=0.035, margin=0.002)   // plant + heel-toe roll + leg IK; heel/margin default scale with leg length
+  look_at(target=(x,y,z), weight=1.0, bone="head", axis=(1,0,0))      // one bone, local aim axis; no bone = spine/chest/head
+  mirror_clip(from="_L", to="_R", shift=0.5)                           // copy one side's keys onto the other (.L, -l, left...)
+  rotation_constraint("c", source="forearm_L", link="elbow_fix_L", ratio=0.5, mode="follow"|"share")
+  rotation_constraint("c", link=["spine","chest","upper_chest"], mode="spread")
   jump_arc(height=0.65, forward=0.6) | dodge_roll(dir=(1,0,0), distance=1.35) | crouch_walk(speed=0.9) | strafe_pack(eight_way=false)
   quadruped_rig("wolf") | quadruped_gait("trot"|"gallop", speed=4.2) | scale_rig(0.65)
 
@@ -279,7 +284,8 @@ Ragdoll, Synced Duels, Facial, Props & Engine Packs:
   ragdoll_death(at=0.15, duration=0.85, impulse=(-3.0,0.2,1.5))
   pair_scene(clip_a, clip_b, offset_a=(-0.6,0,0), yaw_a=0, offset_b=(0.7,0,0), yaw_b=180, sync_hitbox=true)
   blink_cycle(interval=2.6, duration=0.18) | lip_sync("Hold the line!", at=0.05, cps=12)
-  morph(name="blink", at=(x,y,z), radius=0.04, delta=(dx,dy,dz), mirror_y=true) | morph_key(t=0.5, target="blink", weight=1.0, ease="smoothstep")
+  morph_target("blink_L", mesh="face", at=(x,y,z), radius=0.02, delta=(dx,dy,dz), z_min=z, z_max=z, mirror=false)  // repeat = more strokes
+  keyframe(time=0.4, morph="blink_L", weight=1.0, ease="smoothstep") | blink_cycle(shapes=[("blink", ["blink_L","blink_R"]), ("jaw_open", "jawOpen")])
   event("vfx_slash", at=0.28, value="impact") | hitbox("slash", bone="forearm_R", from=0.18, to=0.35, radius=0.22, damage=30, kind="hitbox"|"hurtbox"|"iframe")
   swap_slot("slot_head", at=0.16, attachment="battle_cry") | root_motion("extract"|"in_place") | pack_clips([slash, idle, walk, run])
   state_machine(entry="idle", transitions=[("idle","run",0.15,"speed>0.5")])
@@ -288,9 +294,6 @@ Ragdoll, Synced Duels, Facial, Props & Engine Packs:
   groom_curves("hair_groom", attach="head", guides=8, strands=48, length=0.42, clump=0.45) | shutter(subframes=3, open=-0.25, close=0.25)
   rope_3d("r", from=..., to=..., segments=8, pin_end=false) | rope_2d(...) | prop_chest("c") | prop_chest_2d("c") | prop_door("d") | prop_sign("s")
   VFX USD Exports: .usda (points + velocities + accelerations + UsdGeomBasisCurves) | .layered.usda (root + _rig/_anim/_cfx subLayers)
-  mirror_bones(from="left", to="right") | nocollide("bone") | limits("bone", range_x=, range_y=, range_z=, cone=, twist=) | attach_mesh(bone="head", mesh="prop", world=false)
-  key(t=0.0, bone="hips", rot=(rx,ry,rz), twist=deg, move=(mx,my,mz), ease="smooth"|"linear") | pin("foot", t0=0.0, t1=0.6, fade=0.06, speed=1.0) | mirror_keys(from="left", to="right", shift=0.5)
-  spread(bones=[...]) | share(child=, parent=, ratio=) | follow(bone=, of=, ratio=) | aim("head", target=(x,y,z), weight=1.0) | solve_keys(in_place_speed=1.0)
 "#;
 
 /// Focused Robotics, MuJoCo/URDF/OpenUSD & PufferLib RL reference.
@@ -359,4 +362,16 @@ pub fn render_gbnf() -> String {
     }
     s.push('\n');
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gbnf_and_gamedev_spec_have_morph_target() {
+        let g = render_gbnf();
+        assert!(g.contains("\"morph_target\""));
+        assert!(SPEC_GAMEDEV.contains("morph_target(") && !SPEC_CORE.contains("morph"));
+    }
 }

@@ -180,6 +180,8 @@ fn main() {
             let mut outs: Vec<PathBuf> = Vec::new();
             let mut stream_stdout = false;
             let mut out_format = String::from("glb");
+            let mut focus: Option<String> = None;
+            let mut focus_radius: Option<f64> = None;
             let mut in_mesh: Option<String> = None;
             let mut inline_code: Option<String> = None;
             let mut script_path: Option<PathBuf> = None;
@@ -196,7 +198,7 @@ fn main() {
                             eprintln!("--focus requires a bone name");
                             process::exit(1);
                         }
-                        env::set_var("BONEDRY_RENDER_FOCUS", &args[i]);
+                        focus = Some(args[i].clone());
                     }
                     "--focus-radius" => {
                         i += 1;
@@ -204,7 +206,13 @@ fn main() {
                             eprintln!("--focus-radius requires meters");
                             process::exit(1);
                         }
-                        env::set_var("BONEDRY_RENDER_FOCUS_RADIUS", &args[i]);
+                        focus_radius = match args[i].parse::<f64>() {
+                            Ok(r) if r.is_finite() && r > 0.0 => Some(r),
+                            _ => {
+                                eprintln!("--focus-radius requires a positive number of meters");
+                                process::exit(1);
+                            }
+                        };
                     }
                     "--eval" | "-e" => {
                         i += 1;
@@ -250,6 +258,7 @@ fn main() {
 
             let mut engine = BoneDryEngine::new();
             engine.deny_warnings = deny_warnings;
+            engine.png_focus = focus.map(|b| (b, focus_radius));
 
             // Optional Forma/Hullyeah pipe input: `--in <path | ->` mounts binary `.glb` into VFS
             let mut stdin_consumed = false;

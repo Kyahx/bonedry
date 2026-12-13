@@ -1,7 +1,8 @@
 use crate::coords::{gltf_to_z_up_quat, gltf_to_z_up_vec3};
 use bonedry_core::{
-    Clip, JointKind, Link, LinkId, LinkTrack, MassProperties, MaterialPbr, Mat3, Quat, RigGraph,
-    SkinBinding, Transform, TriMesh, Vec3,
+    AlphaMode, Clip, JointKind, Link, LinkId, LinkTrack, MassProperties, MaterialGroup,
+    MaterialPbr, Mat3, Quat, RigGraph, SkinBinding, TextureImage, TextureSampler, Transform,
+    TriMesh, Vec3,
 };
 use serde_json::Value;
 
@@ -65,21 +66,8 @@ fn parse_lod_owner(name: &str) -> Option<(String, u8)> {
 }
 
 fn transform_mesh_by(mesh: &TriMesh, tf: &Transform) -> TriMesh {
-    let positions: Vec<Vec3> = mesh
-        .positions
-        .iter()
-        .map(|&p| tf.transform_point(p))
-        .collect();
-    let mut out = TriMesh::new(mesh.name.clone(), positions, mesh.indices.clone());
-    if mesh.normals.len() == mesh.positions.len() {
-        out.normals = mesh
-            .normals
-            .iter()
-            .map(|&n| tf.transform_dir(n).normalize_or_zero())
-            .collect();
-    }
-    out.uvs = mesh.uvs.clone();
-    out.material = mesh.material.clone();
+    let mut out = mesh.transformed(tf);
+    out.recompute_normals();
     out
 }
 
@@ -103,16 +91,8 @@ fn find_owner_index(parts: &[ImportedPart], primary: &str, alt: Option<&str>) ->
     if primary.is_empty() || parts.len() == 1 {
         return Some(0);
     }
-    // Match multi-material split parts (`<owner>__<mat>` or `<owner>__p<idx>`)
-    let p_low = primary.to_ascii_lowercase();
-    let split_prefix = format!("{p_low}__");
-    if let Some(i) = parts
-        .iter()
-        .position(|p| p.name.to_ascii_lowercase().starts_with(&split_prefix))
-    {
-        return Some(i);
-    }
     // Fallback: longest matching prefix of `primary` against part names
+    let p_low = primary.to_ascii_lowercase();
     parts
         .iter()
         .enumerate()
@@ -174,7 +154,241 @@ fn accessor_slice<'a>(
     Ok((slice, count, comp_type, stride))
 }
 
-fn parse_node_local_tf(node: &Value) -> Transform {
+fn surface_view<'a>(
+    json: &Value,
+    bin: &'a [u8],
+    reference: &Value,
+    count: usize,
+    element_size: usize,
+) -> Result<(&'a [u8], usize), String> {
+    let view = reference["bufferView"]
+        .as_u64()
+        .and_then(|index| json["bufferViews"].get(index as usize))
+        .ok_or("missing surface attribute buffer view")?;
+    if view["buffer"].as_u64() != Some(0) {
+        return Err("surface attribute must reference the GLB BIN buffer".into());
+    }
+    let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let length = view["byteLength"]
+        .as_u64()
+        .ok_or("missing buffer view length")? as usize;
+    let offset = reference["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let stride = view["byteStride"].as_u64().unwrap_or(element_size as u64) as usize;
+    let required = count
+        .saturating_sub(1)
+        .saturating_mul(stride)
+        .saturating_add(element_size);
+    let bytes = bin
+        .get(start..)
+        .and_then(|bytes| bytes.get(..length))
+        .and_then(|bytes| bytes.get(offset..))
+        .filter(|bytes| stride >= element_size && bytes.len() >= required)
+        .ok_or("surface attribute exceeds its buffer view")?;
+    Ok((bytes, stride))
+}
+
+fn append_surface_attribute<const N: usize>(
+    channel: &mut Vec<[f32; N]>,
+    json: &Value,
+    bin: &[u8],
+    primitive: &Value,
+    semantic: &str,
+    vertices: std::ops::Range<usize>,
+    fill: [f32; N],
+) -> Result<(), String> {
+    let Some(index) = primitive["attributes"][semantic].as_u64() else {
+        if !channel.is_empty() {
+            channel.resize(vertices.end, fill);
+        }
+        return Ok(());
+    };
+    let accessor = json["accessors"]
+        .get(index as usize)
+        .ok_or_else(|| format!("missing {semantic} accessor"))?;
+    if accessor["count"].as_u64() != Some(vertices.len() as u64) {
+        return Err(format!("{semantic} accessor count differs from POSITION"));
+    }
+    let width = match accessor["type"].as_str() {
+        Some("VEC2") if N == 2 => 2,
+        Some("VEC3") if semantic == "COLOR_0" => 3,
+        Some("VEC4") if N == 4 => 4,
+        _ => return Err(format!("invalid {semantic} accessor type")),
+    };
+    let component = accessor["componentType"].as_u64().unwrap_or(0);
+    let normalized = accessor["normalized"].as_bool().unwrap_or(false);
+    let size = match component {
+        5126 if !normalized => 4,
+        5121 if normalized && semantic != "TANGENT" => 1,
+        5123 if normalized && semantic != "TANGENT" => 2,
+        _ => return Err(format!("unsupported {semantic} component type {component}")),
+    };
+    let decode = |bytes: &[u8], offset: usize| -> Result<[f32; N], String> {
+        let mut value = fill;
+        for (i, slot) in value[..width].iter_mut().enumerate() {
+            let offset = offset + i * size;
+            *slot = match component {
+                5121 => f32::from(bytes[offset]) / 255.0,
+                5123 => f32::from(read_u16_le(bytes, offset)?) / 65535.0,
+                _ => read_f32_le(bytes, offset)?,
+            };
+        }
+        if semantic == "TANGENT" {
+            (value[1], value[2]) = (-value[2], value[1]);
+        }
+        Ok(value)
+    };
+    channel.resize(vertices.start, fill);
+    if accessor.get("bufferView").is_some() {
+        let (bytes, stride) = surface_view(json, bin, accessor, vertices.len(), width * size)?;
+        for i in 0..vertices.len() {
+            channel.push(decode(bytes, i * stride)?);
+        }
+    } else {
+        let mut zero = fill;
+        zero[..width].fill(0.0);
+        channel.resize(vertices.end, zero);
+    }
+    if let Some(sparse) = accessor.get("sparse") {
+        let count = sparse["count"]
+            .as_u64()
+            .filter(|&count| count > 0 && count <= vertices.len() as u64)
+            .ok_or("invalid sparse surface attribute count")? as usize;
+        let index_size = match sparse["indices"]["componentType"].as_u64() {
+            Some(5121) => 1,
+            Some(5123) => 2,
+            Some(5125) => 4,
+            _ => return Err("invalid sparse surface attribute index type".into()),
+        };
+        let (indices, index_stride) = surface_view(json, bin, &sparse["indices"], count, index_size)?;
+        let (values, stride) = surface_view(json, bin, &sparse["values"], count, width * size)?;
+        let channel = &mut channel[vertices];
+        for i in 0..count {
+            let offset = i * index_stride;
+            let index = match index_size {
+                1 => u32::from(indices[offset]),
+                2 => u32::from(read_u16_le(indices, offset)?),
+                _ => read_u32_le(indices, offset)?,
+            } as usize;
+            let slot = channel
+                .get_mut(index)
+                .ok_or("sparse surface attribute index exceeds POSITION count")?;
+            *slot = decode(values, i * stride)?;
+        }
+    }
+    Ok(())
+}
+
+/// Read `material` into a `MaterialPbr`, with embedded images, alpha mode and sidedness.
+/// Absent factors keep the BoneDry defaults unless the material has textures; then the
+/// glTF defaults (white, fully metallic, fully rough) apply so the maps read as authored.
+fn parse_material(
+    json: &Value,
+    bin: &[u8],
+    material: Option<usize>,
+) -> Result<MaterialPbr, String> {
+    let mut mat = MaterialPbr::default();
+    let Some(index) = material else {
+        return Ok(mat);
+    };
+    let mv = json["materials"]
+        .get(index)
+        .ok_or_else(|| format!("missing material {index}"))?;
+    if let Some(name) = mv["name"].as_str() {
+        mat.name = name.to_string();
+    }
+    let pbr = &mv["pbrMetallicRoughness"];
+    mat.base_color_texture = parse_texture(json, bin, &pbr["baseColorTexture"])?;
+    mat.metallic_roughness_texture = parse_texture(json, bin, &pbr["metallicRoughnessTexture"])?;
+    mat.normal_texture = parse_texture(json, bin, &mv["normalTexture"])?;
+    mat.occlusion_texture = parse_texture(json, bin, &mv["occlusionTexture"])?;
+    if mat.has_textures() {
+        mat.base_color = [1.0; 4];
+        mat.metallic = 1.0;
+        mat.roughness = 1.0;
+    }
+    if let Some(cf) = pbr["baseColorFactor"].as_array() {
+        if cf.len() == 4 {
+            mat.base_color = [
+                cf[0].as_f64().unwrap_or(0.7) as f32,
+                cf[1].as_f64().unwrap_or(0.7) as f32,
+                cf[2].as_f64().unwrap_or(0.7) as f32,
+                cf[3].as_f64().unwrap_or(1.0) as f32,
+            ];
+        }
+    }
+    if let Some(mf) = pbr["metallicFactor"].as_f64() {
+        mat.metallic = mf as f32;
+    }
+    if let Some(rf) = pbr["roughnessFactor"].as_f64() {
+        mat.roughness = rf as f32;
+    }
+    mat.alpha_mode = match mv["alphaMode"].as_str() {
+        None | Some("OPAQUE") => AlphaMode::Opaque,
+        Some("MASK") => AlphaMode::Mask,
+        Some("BLEND") => AlphaMode::Blend,
+        Some(other) => return Err(format!("material {index} has invalid alphaMode '{other}'")),
+    };
+    mat.alpha_cutoff = mv["alphaCutoff"].as_f64().map(|v| v as f32);
+    mat.double_sided = mv["doubleSided"].as_bool().unwrap_or(false);
+    Ok(mat)
+}
+
+/// Read a `textureInfo` whose image is stored in the GLB BIN chunk. Images referenced by
+/// `uri` are not embedded and are skipped, as before.
+fn parse_texture(json: &Value, bin: &[u8], info: &Value) -> Result<Option<TextureImage>, String> {
+    let Some(index) = info["index"].as_u64() else {
+        return Ok(None);
+    };
+    let texture = json["textures"]
+        .get(index as usize)
+        .ok_or_else(|| format!("missing texture {index}"))?;
+    let Some(source) = texture["source"].as_u64() else {
+        return Ok(None);
+    };
+    let image = json["images"]
+        .get(source as usize)
+        .ok_or_else(|| format!("missing image {source}"))?;
+    let Some(view) = image["bufferView"].as_u64() else {
+        return Ok(None);
+    };
+    let view = json["bufferViews"]
+        .get(view as usize)
+        .ok_or_else(|| format!("missing image buffer view {view}"))?;
+    if view["buffer"].as_u64() != Some(0) {
+        return Err("image must reference the GLB BIN buffer".into());
+    }
+    let start = view["byteOffset"].as_u64().unwrap_or(0) as usize;
+    let length = view["byteLength"]
+        .as_u64()
+        .ok_or("missing image buffer view length")? as usize;
+    let bytes = start
+        .checked_add(length)
+        .and_then(|end| bin.get(start..end))
+        .ok_or("image exceeds the GLB BIN chunk")?;
+    let mime_type = image["mimeType"]
+        .as_str()
+        .ok_or("embedded image missing mimeType")?
+        .to_string();
+    let mut sampler = TextureSampler::default();
+    if let Some(si) = texture["sampler"].as_u64() {
+        let sv = json["samplers"]
+            .get(si as usize)
+            .ok_or_else(|| format!("missing sampler {si}"))?;
+        let field = |key: &str| sv[key].as_u64().map(|v| v as u32);
+        sampler.mag_filter = field("magFilter");
+        sampler.min_filter = field("minFilter");
+        sampler.wrap_s = field("wrapS").unwrap_or(TextureSampler::REPEAT);
+        sampler.wrap_t = field("wrapT").unwrap_or(TextureSampler::REPEAT);
+    }
+    Ok(Some(TextureImage {
+        mime_type,
+        bytes: bytes.to_vec(),
+        sampler,
+        tex_coord: info["texCoord"].as_u64().unwrap_or(0) as u32,
+    }))
+}
+
+pub(crate) fn parse_node_local_tf(node: &Value) -> Transform {
     if let Some(m) = node.get("matrix").and_then(|v| v.as_array()) {
         if m.len() == 16 {
             let vals: Vec<f64> = m.iter().map(|x| x.as_f64().unwrap_or(0.0)).collect();
@@ -231,192 +445,6 @@ fn parse_node_local_tf(node: &Value) -> Transform {
     Transform { pos, rot, scale }
 }
 
-struct PrimGroup {
-    mat_idx: Option<usize>,
-    positions: Vec<Vec3>,
-    normals: Vec<Vec3>,
-    uvs: Vec<[f32; 2]>,
-    has_normals: bool,
-    indices: Vec<[u32; 3]>,
-}
-
-fn parse_gltf_material(
-    json: &Value,
-    bin_bytes: &[u8],
-    materials: &[Value],
-    mat_idx: Option<usize>,
-) -> MaterialPbr {
-    let mut mat = MaterialPbr::default();
-    let Some(mv) = mat_idx.and_then(|mi| materials.get(mi)) else {
-        return mat;
-    };
-    if let Some(mname) = mv["name"].as_str() {
-        mat.name = mname.to_string();
-    }
-    let extract_tex = |tex_info: &Value| -> Option<(Vec<u8>, String)> {
-        let ti = tex_info["index"].as_u64()? as usize;
-        let tex = json["textures"].get(ti)?;
-        let ii = tex["source"].as_u64()? as usize;
-        let img = json["images"].get(ii)?;
-        let bv_idx = img["bufferView"].as_u64()? as usize;
-        let bv = json["bufferViews"].get(bv_idx)?;
-        let bv_off = bv["byteOffset"].as_u64().unwrap_or(0) as usize;
-        let bv_len = bv["byteLength"].as_u64().unwrap_or(0) as usize;
-        let slice = bin_bytes.get(bv_off..bv_off + bv_len)?;
-        let mime = img["mimeType"].as_str().unwrap_or("image/png").to_string();
-        Some((slice.to_vec(), mime))
-    };
-    let pbr = &mv["pbrMetallicRoughness"];
-    mat.base_color_image = extract_tex(&pbr["baseColorTexture"]);
-    mat.metallic_roughness_image = extract_tex(&pbr["metallicRoughnessTexture"]);
-    mat.normal_image = extract_tex(&mv["normalTexture"]);
-    mat.occlusion_image = extract_tex(&mv["occlusionTexture"]);
-    let has_any_tex = mat.base_color_image.is_some()
-        || mat.metallic_roughness_image.is_some()
-        || mat.normal_image.is_some()
-        || mat.occlusion_image.is_some();
-    if let Some(cf) = pbr["baseColorFactor"].as_array() {
-        if cf.len() == 4 {
-            mat.base_color = [
-                cf[0].as_f64().unwrap_or(1.0) as f32,
-                cf[1].as_f64().unwrap_or(1.0) as f32,
-                cf[2].as_f64().unwrap_or(1.0) as f32,
-                cf[3].as_f64().unwrap_or(1.0) as f32,
-            ];
-        }
-    } else if has_any_tex {
-        mat.base_color = [1.0, 1.0, 1.0, 1.0];
-    }
-    if let Some(mf) = pbr["metallicFactor"].as_f64() {
-        mat.metallic = mf as f32;
-    } else if has_any_tex {
-        mat.metallic = 1.0;
-    }
-    if let Some(rf) = pbr["roughnessFactor"].as_f64() {
-        mat.roughness = rf as f32;
-    } else if has_any_tex {
-        mat.roughness = 1.0;
-    }
-    if let Some(am) = mv["alphaMode"].as_str() {
-        mat.alpha_mode = Some(am.to_string());
-    }
-    if let Some(ac) = mv["alphaCutoff"].as_f64() {
-        mat.alpha_cutoff = Some(ac as f32);
-    }
-    if let Some(ds) = mv["doubleSided"].as_bool() {
-        mat.double_sided = ds;
-    }
-    mat
-}
-
-/// Extract positions, normals, UVs, and indices for each material group of a mesh node.
-fn read_primitive_groups(
-    json: &Value,
-    bin_bytes: &[u8],
-    mesh_val: &Value,
-) -> Result<Vec<PrimGroup>, String> {
-    let mut groups: Vec<PrimGroup> = Vec::new();
-    let Some(prims) = mesh_val["primitives"].as_array() else {
-        return Ok(groups);
-    };
-    for prim in prims {
-        let mat_idx = prim["material"].as_u64().map(|v| v as usize);
-        let gi = match groups.iter().position(|g| g.mat_idx == mat_idx) {
-            Some(existing) => existing,
-            None => {
-                groups.push(PrimGroup {
-                    mat_idx,
-                    positions: Vec::new(),
-                    normals: Vec::new(),
-                    uvs: Vec::new(),
-                    has_normals: true,
-                    indices: Vec::new(),
-                });
-                groups.len() - 1
-            }
-        };
-        let g = &mut groups[gi];
-        let base_v = g.positions.len() as u32;
-        let pos_acc = prim["attributes"]["POSITION"]
-            .as_u64()
-            .ok_or("glTF primitive missing POSITION")? as usize;
-        let (slice, count, comp_type, stride) = accessor_slice(json, bin_bytes, pos_acc)?;
-        if comp_type != 5126 {
-            return Err("POSITION accessor must be FLOAT (5126)".into());
-        }
-        let step = if stride > 0 { stride } else { 12 };
-        for i in 0..count {
-            let o = i * step;
-            let v_yup = Vec3::new(
-                read_f32_le(slice, o)? as f64,
-                read_f32_le(slice, o + 4)? as f64,
-                read_f32_le(slice, o + 8)? as f64,
-            );
-            g.positions.push(gltf_to_z_up_vec3(v_yup));
-        }
-
-        if let Some(nrm_acc) = prim["attributes"]["NORMAL"].as_u64().map(|v| v as usize) {
-            let (nslice, ncount, ncomp, nstride) = accessor_slice(json, bin_bytes, nrm_acc)?;
-            if ncomp == 5126 && ncount == count {
-                let nstep = if nstride > 0 { nstride } else { 12 };
-                for i in 0..ncount {
-                    let o = i * nstep;
-                    let n_yup = Vec3::new(
-                        read_f32_le(nslice, o)? as f64,
-                        read_f32_le(nslice, o + 4)? as f64,
-                        read_f32_le(nslice, o + 8)? as f64,
-                    );
-                    g.normals.push(gltf_to_z_up_vec3(n_yup).normalize_or_zero());
-                }
-            } else {
-                g.has_normals = false;
-            }
-        } else {
-            g.has_normals = false;
-        }
-
-        if let Some(uv_acc) = prim["attributes"]["TEXCOORD_0"].as_u64().map(|v| v as usize) {
-            let (uslice, ucount, ucomp, ustride) = accessor_slice(json, bin_bytes, uv_acc)?;
-            if ucomp == 5126 && ucount == count {
-                g.uvs.resize(base_v as usize, [0.0, 0.0]);
-                let ustep = if ustride > 0 { ustride } else { 8 };
-                for i in 0..ucount {
-                    let o = i * ustep;
-                    g.uvs.push([read_f32_le(uslice, o)?, read_f32_le(uslice, o + 4)?]);
-                }
-            } else if !g.uvs.is_empty() {
-                g.uvs.resize(g.positions.len(), [0.0, 0.0]);
-            }
-        } else if !g.uvs.is_empty() {
-            g.uvs.resize(g.positions.len(), [0.0, 0.0]);
-        }
-
-        if let Some(idx_acc) = prim["indices"].as_u64().map(|v| v as usize) {
-            let (islice, icount, icomp, _) = accessor_slice(json, bin_bytes, idx_acc)?;
-            let mut raw_idx = Vec::with_capacity(icount);
-            for i in 0..icount {
-                let v = match icomp {
-                    5125 => read_u32_le(islice, i * 4)?,
-                    5123 => read_u16_le(islice, i * 2)? as u32,
-                    5121 => *islice.get(i).ok_or("EOF u8 index")? as u32,
-                    _ => return Err(format!("unsupported index type {icomp}")),
-                };
-                raw_idx.push(base_v + v);
-            }
-            for tri in raw_idx.chunks_exact(3) {
-                g.indices.push([tri[0], tri[1], tri[2]]);
-            }
-        } else {
-            for tri in (0..count as u32).step_by(3) {
-                if tri + 2 < count as u32 {
-                    g.indices.push([base_v + tri, base_v + tri + 1, base_v + tri + 2]);
-                }
-            }
-        }
-    }
-    Ok(groups)
-}
-
 /// Pure-Rust glTF 2.0 `.glb` importer for multi-part `forma` assemblies.
 /// Converts glTF RH Y-up -> BoneDry canonical RH Z-up meters.
 pub fn import_glb_bytes(bytes: &[u8]) -> Result<Vec<ImportedPart>, String> {
@@ -454,7 +482,6 @@ pub fn import_glb_bytes(bytes: &[u8]) -> Result<Vec<ImportedPart>, String> {
 
     let nodes = json["nodes"].as_array().cloned().unwrap_or_default();
     let meshes = json["meshes"].as_array().cloned().unwrap_or_default();
-    let materials = json["materials"].as_array().cloned().unwrap_or_default();
 
     // Determine root nodes from active scene or unparented nodes
     let mut root_indices: Vec<usize> = Vec::new();
@@ -505,62 +532,144 @@ pub fn import_glb_bytes(bytes: &[u8]) -> Result<Vec<ImportedPart>, String> {
 
         if let Some(mesh_idx) = node["mesh"].as_u64().map(|v| v as usize) {
             if let Some(mesh_val) = meshes.get(mesh_idx) {
-                let base_name = node["name"]
+                let name = node["name"]
                     .as_str()
                     .or_else(|| mesh_val["name"].as_str())
                     .map(|s| s.to_string())
                     .unwrap_or_else(|| format!("part_{n_idx}"));
 
-                let groups = read_primitive_groups(&json, bin_bytes, mesh_val)?;
-                let multi_group = groups.len() > 1;
-                for (gi, g) in groups.into_iter().enumerate() {
-                    let mat = parse_gltf_material(&json, bin_bytes, &materials, g.mat_idx);
-                    let part_name = if !multi_group {
-                        base_name.clone()
-                    } else if !mat.name.is_empty()
-                        && mat.name != base_name
-                        && !(g.mat_idx.is_none() && mat.name == "default_alloy")
-                    {
-                        format!("{base_name}__{}", mat.name)
-                    } else {
-                        format!("{base_name}__p{gi}")
-                    };
+                let mut positions = Vec::new();
+                let mut indices = Vec::new();
+                let mut texcoords = Vec::new();
+                let mut tangents = Vec::new();
+                let mut colors = Vec::new();
+                // Consecutive primitives with the same material form one triangle range.
+                let mut ranges: Vec<(Option<usize>, std::ops::Range<usize>)> = Vec::new();
 
-                    let mut tri_mesh = TriMesh::new(part_name.clone(), g.positions, g.indices);
-                    if g.has_normals && g.normals.len() == tri_mesh.positions.len() {
-                        tri_mesh.normals = g.normals;
-                    }
-                    if g.uvs.len() == tri_mesh.positions.len() {
-                        tri_mesh.uvs = g.uvs;
-                    }
-                    tri_mesh.material = mat;
-
-                    let mut rest_zup = Transform {
-                        pos: gltf_to_z_up_vec3(world_yup.pos),
-                        rot: gltf_to_z_up_quat(world_yup.rot),
-                        scale: Vec3::new(world_yup.scale.x, world_yup.scale.z, world_yup.scale.y),
-                    };
-                    // Bake non-unit scale directly into mesh vertices so rigid-body XPBD stays exact
-                    if (rest_zup.scale - Vec3::ONE).length_sq() > 1e-10 {
-                        for p in &mut tri_mesh.positions {
-                            *p = Vec3::new(
-                                p.x * rest_zup.scale.x,
-                                p.y * rest_zup.scale.y,
-                                p.z * rest_zup.scale.z,
-                            );
+                if let Some(prims) = mesh_val["primitives"].as_array() {
+                    for prim in prims {
+                        let base_v = positions.len() as u32;
+                        let first_triangle = indices.len();
+                        let pos_acc = prim["attributes"]["POSITION"]
+                            .as_u64()
+                            .ok_or("glTF primitive missing POSITION")?
+                            as usize;
+                        let (slice, count, comp_type, stride) =
+                            accessor_slice(&json, bin_bytes, pos_acc)?;
+                        if comp_type != 5126 {
+                            return Err("POSITION accessor must be FLOAT (5126)".into());
                         }
-                        tri_mesh.recompute_normals();
-                        rest_zup.scale = Vec3::ONE;
-                    }
+                        let step = if stride > 0 { stride } else { 12 };
+                        for i in 0..count {
+                            let o = i * step;
+                            let v_yup = Vec3::new(
+                                read_f32_le(slice, o)? as f64,
+                                read_f32_le(slice, o + 4)? as f64,
+                                read_f32_le(slice, o + 8)? as f64,
+                            );
+                            positions.push(gltf_to_z_up_vec3(v_yup));
+                        }
+                        let vertices = base_v as usize..positions.len();
+                        append_surface_attribute(
+                            &mut texcoords,
+                            &json,
+                            bin_bytes,
+                            prim,
+                            "TEXCOORD_0",
+                            vertices.clone(),
+                            [0.0; 2],
+                        )?;
+                        append_surface_attribute(
+                            &mut tangents,
+                            &json,
+                            bin_bytes,
+                            prim,
+                            "TANGENT",
+                            vertices.clone(),
+                            [1.0, 0.0, 0.0, 1.0],
+                        )?;
+                        append_surface_attribute(
+                            &mut colors,
+                            &json,
+                            bin_bytes,
+                            prim,
+                            "COLOR_0",
+                            vertices,
+                            [1.0; 4],
+                        )?;
 
-                    out_parts.push(ImportedPart {
-                        name: part_name,
-                        mesh: tri_mesh,
-                        rest_world: rest_zup,
-                        collision_hulls: Vec::new(),
-                        lod_meshes: Vec::new(),
-                    });
+                        if let Some(idx_acc) = prim["indices"].as_u64().map(|v| v as usize) {
+                            let (islice, icount, icomp, _) =
+                                accessor_slice(&json, bin_bytes, idx_acc)?;
+                            let mut raw_idx = Vec::with_capacity(icount);
+                            for i in 0..icount {
+                                let v = match icomp {
+                                    5125 => read_u32_le(islice, i * 4)?,
+                                    5123 => read_u16_le(islice, i * 2)? as u32,
+                                    5121 => *islice.get(i).ok_or("EOF u8 index")? as u32,
+                                    _ => return Err(format!("unsupported index type {icomp}")),
+                                };
+                                raw_idx.push(base_v + v);
+                            }
+                            for tri in raw_idx.chunks_exact(3) {
+                                indices.push([tri[0], tri[1], tri[2]]);
+                            }
+                        } else {
+                            for tri in (0..count as u32).step_by(3) {
+                                if tri + 2 < count as u32 {
+                                    indices.push([base_v + tri, base_v + tri + 1, base_v + tri + 2]);
+                                }
+                            }
+                        }
+
+                        let material = prim["material"].as_u64().map(|mi| mi as usize);
+                        match ranges.last_mut() {
+                            Some((last, range)) if *last == material => range.end = indices.len(),
+                            _ if indices.len() == first_triangle => {}
+                            _ => ranges.push((material, first_triangle..indices.len())),
+                        }
+                    }
                 }
+
+                let mut tri_mesh = TriMesh::new(name.clone(), positions, indices);
+                let first_material = ranges.first().and_then(|(material, _)| *material);
+                tri_mesh.material = parse_material(&json, bin_bytes, first_material)?;
+                if ranges.len() > 1 {
+                    for (material, triangles) in ranges {
+                        tri_mesh.material_groups.push(MaterialGroup {
+                            triangles,
+                            material: parse_material(&json, bin_bytes, material)?,
+                        });
+                    }
+                }
+                tri_mesh.texcoords = texcoords;
+                tri_mesh.tangents = tangents;
+                tri_mesh.colors = colors;
+
+                let mut rest_zup = Transform {
+                    pos: gltf_to_z_up_vec3(world_yup.pos),
+                    rot: gltf_to_z_up_quat(world_yup.rot),
+                    scale: Vec3::new(world_yup.scale.x, world_yup.scale.z, world_yup.scale.y),
+                };
+                // Bake non-unit scale directly into mesh vertices so rigid-body XPBD stays exact
+                if (rest_zup.scale - Vec3::ONE).length_sq() > 1e-10 {
+                    tri_mesh = transform_mesh_by(
+                        &tri_mesh,
+                        &Transform {
+                            scale: rest_zup.scale,
+                            ..Transform::IDENTITY
+                        },
+                    );
+                    rest_zup.scale = Vec3::ONE;
+                }
+
+                out_parts.push(ImportedPart {
+                    name,
+                    mesh: tri_mesh,
+                    rest_world: rest_zup,
+                    collision_hulls: Vec::new(),
+                    lod_meshes: Vec::new(),
+                });
             }
         }
 

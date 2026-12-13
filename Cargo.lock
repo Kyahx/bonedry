@@ -165,6 +165,7 @@ version = "0.2.0"
 dependencies = [
  "bonedry-core",
  "serde",
+ "serde_json",
 ]
 
 [[package]]

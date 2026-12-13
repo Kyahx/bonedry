@@ -5,6 +5,20 @@ use bonedry_core::{Clip, LintIssue, LintReport, LintSeverity};
 pub fn check_track_hygiene(clip: &Clip) -> LintReport {
     let mut report = LintReport::default();
 
+    // 0. Ease names outside the vocabulary (eased as smoothstep)
+    for ease in &clip.unknown_eases {
+        report.push(LintIssue {
+            severity: LintSeverity::Error,
+            code: "UNKNOWN_EASE".into(),
+            message: format!(
+                "keyframe ease \"{ease}\" is not \"linear\", \"cubic\", \"smoothstep\" or \"sine\" (eased as smoothstep)"
+            ),
+            time_range: None,
+            links: Vec::new(),
+            contact_point: None,
+        });
+    }
+
     // 1. Time monotonic & finite check
     for (i, &t) in clip.times.iter().enumerate() {
         if !t.is_finite() {

@@ -2,6 +2,7 @@ use crate::cloth::{ClothGarment3D, GroomCurves3D};
 use crate::gamedev::{EquippedProp3D, Socket3D};
 use crate::math::{Mat3, Quat, Transform, Vec3};
 use crate::mesh::TriMesh;
+use crate::side::{side_and_flip, Side};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
@@ -165,9 +166,6 @@ pub struct Joint {
     pub armature: f64,
     pub max_torque: Option<f64>,
     pub is_loop_closure: bool,
-    /// Optional per-axis anatomical Euler ZYX limits `(lo, hi)` in radians relative to parent/rest.
-    #[serde(default)]
-    pub euler_limits_rad: Option<[(f64, f64); 3]>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -445,7 +443,6 @@ impl RigGraph {
             armature: 0.0,
             max_torque: None,
             is_loop_closure,
-            euler_limits_rad: None,
         });
         self.add_contact_exclude(parent, child);
         id
@@ -505,60 +502,35 @@ impl RigGraph {
         (tree_joints, loop_joints)
     }
 
-    /// Set anatomical joint limits on the primary (non-loop-closure) joint driving `child_link`.
-    /// `euler_deg` specifies `(lo, hi)` in degrees for `(X, Y, Z)` Euler ZYX delta rotations.
-    /// `cone_deg` and `twist_deg` apply to `JointKind::Ball`.
+    /// Set `swing` (cone half-angle) and `twist` `(lo, hi)` limits, in radians, on the ball joint
+    /// that drives `child_link` (the same limits as `joint(type="ball", swing=, twist=)`).
     pub fn set_bone_limits(
         &mut self,
         child_link: LinkId,
-        euler_deg: Option<[(f64, f64); 3]>,
-        cone_deg: Option<f64>,
-        twist_deg: Option<(f64, f64)>,
+        swing: Option<f64>,
+        twist: Option<(f64, f64)>,
     ) -> Result<(), String> {
+        let link_name = self.links[child_link.0].name.clone();
         let j = self
             .joints
             .iter_mut()
             .find(|j| j.child == child_link && !j.is_loop_closure)
-            .ok_or_else(|| {
-                format!(
-                    "set_bone_limits: link '{}' has no parent joint",
-                    self.links[child_link.0].name
-                )
-            })?;
-        if let Some([rx, ry, rz]) = euler_deg {
-            let norm = |(a, b): (f64, f64)| {
-                let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                (lo.to_radians(), hi.to_radians())
-            };
-            j.euler_limits_rad = Some([norm(rx), norm(ry), norm(rz)]);
-        }
-        if cone_deg.is_some() || twist_deg.is_some() {
-            match &mut j.kind {
-                JointKind::Ball {
-                    swing_limit,
-                    twist_limit,
-                } => {
-                    if let Some(c) = cone_deg {
-                        *swing_limit = Some(c.abs().to_radians());
-                    }
-                    if let Some((a, b)) = twist_deg {
-                        let (lo, hi) = if a <= b { (a, b) } else { (b, a) };
-                        *twist_limit = Some((lo.to_radians(), hi.to_radians()));
-                    }
+            .ok_or_else(|| format!("bone '{link_name}': swing=/twist= need a parent joint"))?;
+        match &mut j.kind {
+            JointKind::Ball { swing_limit, twist_limit } => {
+                if swing.is_some() {
+                    *swing_limit = swing;
                 }
-                _ => {
-                    return Err(format!(
-                        "set_bone_limits: joint '{}' is not a Ball joint for cone/twist limits",
-                        j.name
-                    ));
+                if twist.is_some() {
+                    *twist_limit = twist;
                 }
+                Ok(())
             }
+            _ => Err(format!("bone '{link_name}': swing=/twist= need a ball joint")),
         }
-        Ok(())
     }
 
-    /// Exclude every pair of links inside the subtree rooted at `root` from collision checks
-    /// (e.g. clustered digits or articulated appendages).
+    /// Exclude every pair of links in the subtree under `root` (root included) from self-collision.
     pub fn exclude_subtree_collisions(&mut self, root: LinkId) {
         let mut subtree = vec![root];
         let mut seen = HashSet::new();
@@ -580,100 +552,69 @@ impl RigGraph {
         }
     }
 
-    /// Mirror bones matching `from` (prefix or suffix) to `to` across the XZ symmetry plane
-    /// (`y -> -y` in Z-up), preserving hierarchy, tags, joint limits, and collision exclusions.
-    pub fn mirror_bones(&mut self, from: &str, to: &str) -> usize {
-        fn swap_name(name: &str, from: &str, to: &str) -> Option<String> {
-            if let Some(rest) = name.strip_prefix(from) {
-                Some(format!("{to}{rest}"))
-            } else {
-                name.strip_suffix(from).map(|rest| format!("{rest}{to}"))
-            }
-        }
-        fn swap_tag(tag: &str, from: &str, to: &str) -> String {
-            if let Some(n) = swap_name(tag, from, to) {
-                return n;
-            }
-            for (a, b) in [("_L", "_R"), (".L", ".R"), ("_l", "_r"), ("left", "right")] {
-                if let Some(n) = swap_name(tag, a, b) {
-                    return n;
-                }
-            }
-            tag.to_string()
-        }
-
+    /// Copy every bone on side `from` (named by [`crate::side`] rules) to the other side
+    /// (`y -> -y`, Z-up) under its twin name, with hierarchy, tags, swing/twist limits and
+    /// contact excludes. Bones whose twin already exists are skipped.
+    /// Returns `(bones on side from, bones created)`.
+    pub fn mirror_bones(&mut self, from: Side) -> (usize, usize) {
+        let twin = |name: &str| match side_and_flip(name) {
+            Some((s, n)) if s == from => Some(n),
+            _ => None,
+        };
         let orig_len = self.links.len();
-        let mut mirrored_count = 0usize;
-
+        let (mut matched, mut created) = (0usize, 0usize);
         for i in 0..orig_len {
-            let src_name = self.links[i].name.clone();
-            let Some(dst_name) = swap_name(&src_name, from, to) else {
+            let Some(dst_name) = twin(&self.links[i].name) else {
                 continue;
             };
+            matched += 1;
             if self.link_id(&dst_name).is_some() {
                 continue;
             }
             let src_id = LinkId(i);
             let (head, tail) = self.bone_segment_world(src_id);
-            let dst_head = Vec3::new(head.x, -head.y, head.z);
-            let dst_tail = Vec3::new(tail.x, -tail.y, tail.z);
-
             let src_joint = self
                 .joints
                 .iter()
                 .find(|j| j.child == src_id && !j.is_loop_closure)
                 .cloned();
             let dst_parent = src_joint.as_ref().map(|j| {
-                let pname = &self.links[j.parent.0].name;
-                let swapped = swap_tag(pname, from, to);
-                if swapped != *pname {
-                    self.link_id(&swapped).unwrap_or(j.parent)
-                } else {
-                    j.parent
-                }
+                twin(&self.links[j.parent.0].name)
+                    .and_then(|n| self.link_id(&n))
+                    .unwrap_or(j.parent)
             });
-            let dst_tag = self.links[i].tags.first().map(|t| swap_tag(t, from, to));
-            let dst_id = self.add_bone_world(dst_name, dst_parent, dst_head, dst_tail, dst_tag);
-
-            if let Some(sj) = src_joint {
-                let euler_mirrored = sj.euler_limits_rad.map(|[rx, ry, rz]| {
-                    [
-                        (-rx.1.to_degrees(), -rx.0.to_degrees()),
-                        (ry.0.to_degrees(), ry.1.to_degrees()),
-                        (-rz.1.to_degrees(), -rz.0.to_degrees()),
-                    ]
-                });
-                let (cone, twist) = match sj.kind {
-                    JointKind::Ball {
-                        swing_limit,
-                        twist_limit,
-                    } => (
-                        swing_limit.map(|s| s.to_degrees()),
-                        twist_limit.map(|(lo, hi)| (-hi.to_degrees(), -lo.to_degrees())),
-                    ),
-                    _ => (None, None),
-                };
-                let _ = self.set_bone_limits(dst_id, euler_mirrored, cone, twist);
+            let dst_tag = self.links[i].tags.first().map(|t| twin(t).unwrap_or_else(|| t.clone()));
+            let dst_id = self.add_bone_world(
+                dst_name,
+                dst_parent,
+                Vec3::new(head.x, -head.y, head.z),
+                Vec3::new(tail.x, -tail.y, tail.z),
+                dst_tag,
+            );
+            // Mirroring across XZ negates twist (as `mirror_clip` negates the quaternion's x and z).
+            if let Some(JointKind::Ball { swing_limit, twist_limit }) = src_joint.map(|j| j.kind) {
+                let twist = twist_limit.map(|(lo, hi)| (-hi, -lo));
+                // The twin's joint is a fresh ball joint, so this cannot fail.
+                let _ = self.set_bone_limits(dst_id, swing_limit, twist);
             }
-            mirrored_count += 1;
+            created += 1;
         }
 
-        let mut pairs_to_add = Vec::new();
+        let mut pairs = Vec::new();
         for &(a, b) in &self.contact_excludes {
-            let ma = swap_name(&self.links[a.0].name, from, to).and_then(|n| self.link_id(&n));
-            let mb = swap_name(&self.links[b.0].name, from, to).and_then(|n| self.link_id(&n));
+            let ma = twin(&self.links[a.0].name).and_then(|n| self.link_id(&n));
+            let mb = twin(&self.links[b.0].name).and_then(|n| self.link_id(&n));
             match (ma, mb) {
-                (Some(la), Some(lb)) => pairs_to_add.push((la, lb)),
-                (Some(la), None) => pairs_to_add.push((la, b)),
-                (None, Some(lb)) => pairs_to_add.push((a, lb)),
+                (Some(la), Some(lb)) => pairs.push((la, lb)),
+                (Some(la), None) => pairs.push((la, b)),
+                (None, Some(lb)) => pairs.push((a, lb)),
                 (None, None) => {}
             }
         }
-        for (a, b) in pairs_to_add {
+        for (a, b) in pairs {
             self.add_contact_exclude(a, b);
         }
-
-        mirrored_count
+        (matched, created)
     }
 }
 
@@ -682,88 +623,41 @@ mod tests {
     use super::*;
 
     #[test]
-    fn mirror_bones_and_nocollide_subtree() {
+    fn mirror_bones_copies_limits_and_subtree_excludes() {
         let mut rig = RigGraph::new("mirror_test");
-        let hips = rig.add_bone_world("hips", None, Vec3::ZERO, Vec3::new(0.0, 0.0, 0.2), None);
-        let l_sh = rig.add_bone_world(
-            "leftShoulder",
-            Some(hips),
-            Vec3::new(0.0, 0.1, 0.5),
-            Vec3::new(0.0, 0.2, 0.5),
-            Some("arm_L".into()),
-        );
-        let l_arm = rig.add_bone_world(
-            "leftUpperArm",
-            Some(l_sh),
-            Vec3::new(0.0, 0.2, 0.5),
-            Vec3::new(0.0, 0.4, 0.3),
-            Some("arm_L".into()),
-        );
-        let l_hand = rig.add_bone_world(
-            "leftHand",
-            Some(l_arm),
-            Vec3::new(0.0, 0.4, 0.3),
-            Vec3::new(0.0, 0.5, 0.2),
-            None,
-        );
-        let _l_idx = rig.add_bone_world(
-            "leftIndexProximal",
-            Some(l_hand),
-            Vec3::new(0.02, 0.5, 0.2),
-            Vec3::new(0.02, 0.55, 0.15),
-            None,
-        );
-        rig.set_bone_limits(
-            l_arm,
-            Some([(-60.0, 40.0), (-30.0, 90.0), (-15.0, 25.0)]),
-            Some(95.0),
-            Some((-90.0, 70.0)),
-        )
-        .unwrap();
-        rig.exclude_subtree_collisions(l_hand);
-
-        let added = rig.mirror_bones("left", "right");
-        assert_eq!(added, 4);
-        let r_arm_id = rig.link_id("rightUpperArm").expect("rightUpperArm created");
-        let (rh, rt) = rig.bone_segment_world(r_arm_id);
-        assert!((rh.y + 0.2).abs() < 1e-6 && (rt.y + 0.4).abs() < 1e-6);
-
-        let r_hand_id = rig.link_id("rightHand").unwrap();
-        let r_idx_id = rig.link_id("rightIndexProximal").unwrap();
-        assert!(rig.is_contact_excluded(r_hand_id, r_idx_id));
-
-        // Mixed naming (`hold_palm.L` child of `leftHand`) still re-parents to `rightHand` on `.L`->`.R` mirror
-        let l_hand_id = rig.link_id("leftHand").unwrap();
-        let _l_palm = rig.add_bone_world(
-            "hold_palm.L",
-            Some(l_hand_id),
-            Vec3::new(0.0, 0.52, 0.2),
-            Vec3::new(0.03, 0.52, 0.17),
-            None,
-        );
-        let suffix_added = rig.mirror_bones(".L", ".R");
-        assert_eq!(suffix_added, 1);
-        let r_palm_id = rig.link_id("hold_palm.R").unwrap();
-        let rp_joint = rig
-            .joints
-            .iter()
-            .find(|j| j.child == r_palm_id && !j.is_loop_closure)
+        let v = Vec3::new;
+        let hips = rig.add_bone_world("hips", None, Vec3::ZERO, v(0.0, 0.0, 0.2), None);
+        let sh = rig.add_bone_world("shoulder_L", Some(hips), v(0.0, 0.1, 0.5), v(0.0, 0.2, 0.5), Some("arm_L".into()));
+        let arm = rig.add_bone_world("upper_arm_L", Some(sh), v(0.0, 0.2, 0.5), v(0.0, 0.4, 0.3), Some("arm_L".into()));
+        let hand = rig.add_bone_world("hand_L", Some(arm), v(0.0, 0.4, 0.3), v(0.0, 0.5, 0.2), None);
+        rig.add_bone_world("index_01_L", Some(hand), v(0.02, 0.5, 0.2), v(0.02, 0.55, 0.15), None);
+        rig.set_bone_limits(arm, Some(95f64.to_radians()), Some((-90f64.to_radians(), 70f64.to_radians())))
             .unwrap();
-        assert_eq!(rp_joint.parent, r_hand_id);
+        rig.exclude_subtree_collisions(hand);
 
-        let rj = rig.joints.iter().find(|j| j.child == r_arm_id).unwrap();
-        let limits = rj.euler_limits_rad.unwrap();
-        assert!((limits[0].0.to_degrees() + 40.0).abs() < 1e-5);
-        assert!((limits[0].1.to_degrees() - 60.0).abs() < 1e-5);
-        assert!((limits[1].0.to_degrees() + 30.0).abs() < 1e-5);
-        if let JointKind::Ball {
-            twist_limit: Some((tlo, thi)),
-            ..
-        } = rj.kind
-        {
-            assert!((tlo.to_degrees() + 70.0).abs() < 1e-5 && (thi.to_degrees() - 90.0).abs() < 1e-5);
-        } else {
-            panic!("expected Ball limits");
-        }
+        assert_eq!(rig.mirror_bones(Side::Left), (4, 4));
+        let r_arm = rig.link_id("upper_arm_R").unwrap();
+        let (rh, rt) = rig.bone_segment_world(r_arm);
+        assert!((rh.y + 0.2).abs() < 1e-9 && (rt.y + 0.4).abs() < 1e-9);
+        assert_eq!(rig.links[r_arm.0].tags, vec!["arm_R".to_string()]);
+        let r_hand = rig.link_id("hand_R").unwrap();
+        assert!(rig.is_contact_excluded(r_hand, rig.link_id("index_01_R").unwrap()));
+        // A second call finds the twins and creates nothing; the right side has nothing new to copy.
+        assert_eq!(rig.mirror_bones(Side::Left), (4, 0));
+        assert_eq!(rig.mirror_bones(Side::Right), (4, 0));
+
+        // Mixed separators: a `.L` child of `hand_L` re-parents onto `hand_R`.
+        rig.add_bone_world("hold_palm.L", Some(hand), v(0.0, 0.52, 0.2), v(0.03, 0.52, 0.17), None);
+        assert_eq!(rig.mirror_bones(Side::Left), (5, 1));
+        let r_palm = rig.link_id("hold_palm.R").unwrap();
+        let pj = rig.joints.iter().find(|j| j.child == r_palm && !j.is_loop_closure).unwrap();
+        assert_eq!(pj.parent, r_hand);
+
+        let rj = rig.joints.iter().find(|j| j.child == r_arm).unwrap();
+        let JointKind::Ball { swing_limit: Some(sw), twist_limit: Some((tlo, thi)) } = rj.kind else {
+            panic!("expected ball limits on the twin");
+        };
+        assert!((sw.to_degrees() - 95.0).abs() < 1e-9);
+        assert!((tlo.to_degrees() + 70.0).abs() < 1e-9 && (thi.to_degrees() - 90.0).abs() < 1e-9);
     }
 }
