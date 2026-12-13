@@ -203,6 +203,65 @@ impl BinBuilder {
 
 /// Export `rig` + optional baked `clip` to a self-contained glTF 2.0 `.glb` binary.
 /// Automatically converts Z-up -> glTF RH Y-up and enforces quaternion hemisphere continuity.
+/// One morph target slot of an exported mesh, in `primitive.targets` order.
+enum MorphSlot {
+    /// A sculpted `morph_target()`.
+    Sculpted(String),
+    /// Upstream's stand-in facial target for a `blink_cycle`/`lip_sync` channel no sculpted target takes.
+    StandIn(&'static str),
+}
+
+/// Stand-in facial target offset (glTF Y-up meters, every vertex), as upstream writes it.
+fn stand_in_delta(channel: &str) -> [f32; 3] {
+    match channel {
+        "blink" => [0.0, -0.004, 0.0],
+        "jaw_open" => [0.0, -0.012, 0.004],
+        _ => [0.006, 0.004, 0.002],
+    }
+}
+
+/// Write the morph targets `slots` of `mesh` (`vcount` vertices) onto every primitive of `mesh_json`,
+/// with `weights` (all 0) and `extras.targetNames`. glTF 2.0 3.7.2.2: all primitives of a mesh MUST
+/// have the same number of targets in the same order. Each primitive here uses all mesh vertices.
+fn attach_morph_targets(
+    bin: &mut BinBuilder,
+    mesh_json: &mut Value,
+    mesh: &bonedry_core::TriMesh,
+    vcount: usize,
+    slots: &[MorphSlot],
+) {
+    let mut targets_json: Vec<Value> = Vec::with_capacity(slots.len());
+    let mut names: Vec<&str> = Vec::with_capacity(slots.len());
+    for slot in slots {
+        let data: Vec<[f32; 3]> = match slot {
+            MorphSlot::Sculpted(name) => {
+                let mt = mesh.morph_targets.iter().find(|m| &m.name == name);
+                (0..vcount)
+                    .map(|vi| {
+                        let d = mt.and_then(|m| m.position_deltas.get(vi).copied()).unwrap_or(Vec3::ZERO);
+                        z_up_to_gltf_vec3(d).to_f32_array()
+                    })
+                    .collect()
+            }
+            MorphSlot::StandIn(ch) => vec![stand_in_delta(ch); vcount],
+        };
+        // POSITION accessors of morph targets MUST have min/max (glTF 2.0 3.7.2.2)
+        let acc = bin.push_vec3_f32(&data, Some(34962), true);
+        targets_json.push(json!({ "POSITION": acc }));
+        names.push(match slot {
+            MorphSlot::Sculpted(n) => n.as_str(),
+            MorphSlot::StandIn(ch) => ch,
+        });
+    }
+    if let Some(prims) = mesh_json["primitives"].as_array_mut() {
+        for prim in prims {
+            prim["targets"] = json!(targets_json);
+        }
+    }
+    mesh_json["weights"] = json!(vec![0.0f32; slots.len()]);
+    mesh_json["extras"] = json!({ "targetNames": names });
+}
+
 pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, String> {
     let mut bin = BinBuilder::new();
     let mut nodes: Vec<Value> = Vec::new();
@@ -217,6 +276,28 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
     }));
 
     let mut link_node_idx: Vec<usize> = Vec::with_capacity(rig.links.len());
+
+    // Sculpted morph targets (`morph_target()`). With none, facial channels export exactly as upstream.
+    let has_target = |n: &str| {
+        rig.skinned_meshes
+            .iter()
+            .any(|sm| sm.mesh.morph_targets.iter().any(|m| m.name == n))
+    };
+    let any_sculpted = rig.skinned_meshes.iter().any(|sm| !sm.mesh.morph_targets.is_empty());
+    // Facial channels no sculpted target takes keep upstream's stand-in targets, decided for all clips
+    // up front so every clip's weights match the target count.
+    let stand_in: Vec<&'static str> = if any_sculpted {
+        let unrouted: Vec<&'static str> = clip
+            .map(|c| c.all_clips().into_iter().flat_map(|cc| cc.unrouted_facial_channels(has_target)).collect())
+            .unwrap_or_default();
+        bonedry_core::FACIAL_CHANNELS.into_iter().filter(|ch| unrouted.contains(ch)).collect()
+    } else {
+        Vec::new()
+    };
+    // Stand-in host as upstream: the head link's mesh, else the first skinned mesh
+    let stand_in_head = rig.link_id("head").filter(|h| rig.links[h.0].mesh.is_some());
+    // (node index, target slots) of every mesh node that carries morph targets in the sculpted path
+    let mut morph_nodes: Vec<(usize, Vec<MorphSlot>)> = Vec::new();
 
     // Link nodes are exported flat (world rest TRS under the root), so record each link's
     // kinematic-tree parent as metadata for external graders that need to pose the skeleton.
@@ -272,7 +353,7 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
             }));
 
             let mesh_idx = meshes.len();
-            meshes.push(json!({
+            let mut mesh_json = json!({
                 "name": mesh.name,
                 "primitives": [{
                     "attributes": {
@@ -282,7 +363,13 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
                     "indices": idx_acc,
                     "material": mat_idx
                 }]
-            }));
+            });
+            if !stand_in.is_empty() && stand_in_head.is_some_and(|h| h.0 == li) && !mesh.positions.is_empty() {
+                let slots: Vec<MorphSlot> = stand_in.iter().map(|ch| MorphSlot::StandIn(ch)).collect();
+                attach_morph_targets(&mut bin, &mut mesh_json, mesh, mesh.positions.len(), &slots);
+                morph_nodes.push((nodes.len(), slots));
+            }
+            meshes.push(mesh_json);
             node["mesh"] = json!(mesh_idx);
         }
 
@@ -334,7 +421,7 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
 
     // Milestone 2: Export glTF 2.0 `skins` (`JOINTS_0`, `WEIGHTS_0`, `inverseBindMatrices`)
     let mut skins: Vec<Value> = Vec::new();
-    for sm in &rig.skinned_meshes {
+    for (smi, sm) in rig.skinned_meshes.iter().enumerate() {
         let pos_data: Vec<[f32; 3]> = sm
             .mesh
             .positions
@@ -364,7 +451,7 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
         }));
 
         let mesh_idx = meshes.len();
-        meshes.push(json!({
+        let mut mesh_json = json!({
             "name": sm.name,
             "primitives": [{
                 "attributes": {
@@ -376,7 +463,23 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
                 "indices": idx_acc,
                 "material": mat_idx
             }]
-        }));
+        });
+        let mut slots: Vec<MorphSlot> = sm
+            .mesh
+            .morph_targets
+            .iter()
+            .map(|mt| MorphSlot::Sculpted(mt.name.clone()))
+            .collect();
+        if smi == 0 && stand_in_head.is_none() && !sm.mesh.positions.is_empty() {
+            slots.extend(stand_in.iter().map(|ch| MorphSlot::StandIn(ch)));
+        }
+        let morph_slots = if slots.is_empty() {
+            None
+        } else {
+            attach_morph_targets(&mut bin, &mut mesh_json, &sm.mesh, sm.mesh.positions.len(), &slots);
+            Some(slots)
+        };
+        meshes.push(mesh_json);
 
         // Build column-major glTF Y-up inverseBindMatrices (MAT4)
         let mut ibms: Vec<[f32; 16]> = Vec::with_capacity(sm.inverse_bind_transforms.len());
@@ -411,6 +514,9 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
             "mesh": mesh_idx,
             "skin": skin_idx
         }));
+        if let Some(slots) = morph_slots {
+            morph_nodes.push((sm_node_idx, slots));
+        }
         root_children.push(sm_node_idx);
     }
 
@@ -675,8 +781,50 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
                 }
             }
 
+            // Sculpted morph targets: one weights channel per mesh node, from keyed tracks, facial
+            // channels routed by name, and stand-ins for the facial channels nothing else takes
+            if any_sculpted {
+                let wmap = c.morph_weights_by_target(has_target);
+                let fac_live = c.facial.as_ref().filter(|f| !f.blink_weights.is_empty());
+                // A stand-in moves only in clips where no sculpted target takes its channel
+                let unrouted = c.unrouted_facial_channels(has_target);
+                let nf = c.times.len();
+                for (node_i, slots) in &morph_nodes {
+                    let drives = slots.iter().any(|sl| match sl {
+                        MorphSlot::Sculpted(n) => wmap.contains_key(n),
+                        MorphSlot::StandIn(_) => fac_live.is_some(),
+                    });
+                    if !drives {
+                        continue;
+                    }
+                    let mut w_flat: Vec<f32> = Vec::with_capacity(nf * slots.len());
+                    for fi in 0..nf {
+                        for sl in slots {
+                            w_flat.push(match sl {
+                                MorphSlot::Sculpted(n) => wmap.get(n).and_then(|w| w.get(fi).copied()).unwrap_or(0.0),
+                                MorphSlot::StandIn(ch) if unrouted.contains(ch) => {
+                                    fac_live.and_then(|f| f.channel(ch).get(fi).copied()).unwrap_or(0.0)
+                                }
+                                MorphSlot::StandIn(_) => 0.0,
+                            });
+                        }
+                    }
+                    let w_acc = bin.push_f32_scalars(&w_flat, false);
+                    let s_w = samplers.len();
+                    samplers.push(json!({
+                        "input": time_acc,
+                        "interpolation": "LINEAR",
+                        "output": w_acc
+                    }));
+                    channels.push(json!({
+                        "sampler": s_w,
+                        "target": { "node": *node_i, "path": "weights" }
+                    }));
+                }
+            }
+
             // Emit glTF 2.0 facial morph targets (`blink`, `jaw_open`, `smile`) if `c.facial` is present
-            if let Some(ref fac) = c.facial {
+            if let Some(ref fac) = c.facial.as_ref().filter(|_| !any_sculpted) {
                 if !fac.blink_weights.is_empty() && !meshes.is_empty() {
                     // Attach 3 facial morph targets to the first skinned mesh (or head link mesh) once
                     let target_mesh_and_node = rig
@@ -823,5 +971,61 @@ impl ExporterAddon for GlbExporter {
             bytes,
             mime: "model/gltf-binary".into(),
         }])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skinned_morph_targets_and_weight_animation_export() {
+        let mut rig = RigGraph::new("morph_hero");
+        let root = rig.add_bone_world("head", None, Vec3::ZERO, Vec3::new(0.0, 0.0, 0.4), None);
+        let mut head_box = bonedry_core::TriMesh::make_box("body", 0.3, 0.3, 0.4);
+        head_box.add_morph_stroke("blink", Vec3::new(0.1, 0.03, 0.1), 0.15, Vec3::new(0.0, 0.0, -0.02), true, None, None);
+        head_box.add_morph_stroke("happy", Vec3::new(0.1, 0.04, 0.0), 0.15, Vec3::new(-0.01, 0.01, 0.02), true, None, None);
+        let nv = head_box.positions.len();
+        rig.skinned_meshes.push(bonedry_core::SkinnedMesh {
+            name: "head_skin".into(),
+            mesh: std::sync::Arc::new(head_box),
+            rest_world: bonedry_core::Transform::IDENTITY,
+            joint_links: vec![root],
+            inverse_bind_transforms: vec![bonedry_core::Transform::IDENTITY],
+            joints: vec![[0, 0, 0, 0]; nv],
+            weights: vec![[1.0, 0.0, 0.0, 0.0]; nv],
+            cor_centers: None,
+            deform_mode: bonedry_core::DeformMode::Lbs,
+        });
+
+        let mut clip = Clip::new("emote", 0.5, 10.0, false);
+        clip.link_tracks = rig
+            .links
+            .iter()
+            .map(|l| bonedry_core::LinkTrack {
+                link_id: l.id,
+                link_name: l.name.clone(),
+                positions: vec![l.rest_world.pos; clip.num_frames()],
+                rotations: vec![l.rest_world.rot; clip.num_frames()],
+                scales: vec![l.rest_world.scale; clip.num_frames()],
+            })
+            .collect();
+        clip.morph_tracks.push(bonedry_core::MorphTrack {
+            target_name: "blink".into(),
+            weights: vec![0.0, 0.5, 1.0, 0.5, 0.0, 0.0],
+        });
+
+        let glb = export_glb_bytes(&rig, Some(&clip)).expect("export morph glb");
+        let jlen = u32::from_le_bytes(glb[12..16].try_into().unwrap()) as usize;
+        let j: Value = serde_json::from_slice(&glb[20..20 + jlen]).unwrap();
+        let mesh = &j["meshes"][0];
+        assert_eq!(mesh["weights"], json!([0.0, 0.0]));
+        assert_eq!(mesh["extras"]["targetNames"], json!(["blink", "happy"]));
+        assert_eq!(mesh["primitives"][0]["targets"].as_array().unwrap().len(), 2);
+        let chs = j["animations"][0]["channels"].as_array().unwrap();
+        let w: Vec<&Value> = chs.iter().filter(|c| c["target"]["path"] == "weights").collect();
+        assert_eq!(w.len(), 1);
+        let s = &j["animations"][0]["samplers"][w[0]["sampler"].as_u64().unwrap() as usize];
+        assert_eq!(j["accessors"][s["output"].as_u64().unwrap() as usize]["count"], json!(12));
     }
 }
