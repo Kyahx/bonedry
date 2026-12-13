@@ -203,7 +203,18 @@ impl BinBuilder {
 
 /// Export `rig` + optional baked `clip` to a self-contained glTF 2.0 `.glb` binary.
 /// Automatically converts Z-up -> glTF RH Y-up and enforces quaternion hemisphere continuity.
+/// Link nodes are flat (world rest TRS under the root) with `bonedry_parent` extras.
 pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, String> {
+    export_glb_impl(rig, clip, false)
+}
+
+/// Same as [`export_glb_bytes`], but link nodes nest along the joint tree (local rest TRS and
+/// parent-local animation tracks), as glTF skeletons do. Chosen by the `.nested.glb` suffix.
+pub fn export_glb_bytes_nested(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, String> {
+    export_glb_impl(rig, clip, true)
+}
+
+fn export_glb_impl(rig: &RigGraph, clip: Option<&Clip>, nested: bool) -> Result<Vec<u8>, String> {
     let mut bin = BinBuilder::new();
     let mut nodes: Vec<Value> = Vec::new();
     let mut meshes: Vec<Value> = Vec::new();
@@ -217,32 +228,41 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
     }));
 
     let mut link_node_idx: Vec<usize> = Vec::with_capacity(rig.links.len());
-    // Spanning-tree parent of each link (loop-closure joints ignored): link nodes nest under their parent
-    // with local rest TRS, and keep `bonedry_parent` extras for external graders.
-    let mut parent_of: Vec<Option<usize>> = vec![None; rig.links.len()];
-    for j in &rig.joints {
-        if j.is_loop_closure || j.parent == j.child {
-            continue;
+    // Flat export: link nodes sit at world rest TRS under the root, so record each link's
+    // kinematic-tree parent as metadata for external graders that need to pose the skeleton.
+    let mut tree_parent: Vec<Option<usize>> = vec![None; rig.links.len()];
+    for j in rig.joints.iter().filter(|j| !j.is_loop_closure) {
+        if let Some(slot) = tree_parent.get_mut(j.child.0) {
+            *slot = Some(j.parent.0);
         }
-        if j.child.0 < rig.links.len()
-            && j.parent.0 < rig.links.len()
-            && parent_of[j.child.0].is_none()
-        {
-            let mut cur = Some(j.parent.0);
-            let mut creates_cycle = false;
-            while let Some(p) = cur {
-                if p == j.child.0 {
-                    creates_cycle = true;
-                    break;
-                }
-                cur = parent_of[p];
+    }
+    // Nested export: spanning-tree parent of each link (loop closures and cycles skipped).
+    let mut parent_of: Vec<Option<usize>> = vec![None; rig.links.len()];
+    if nested {
+        for j in &rig.joints {
+            if j.is_loop_closure || j.parent == j.child {
+                continue;
             }
-            if !creates_cycle {
-                parent_of[j.child.0] = Some(j.parent.0);
+            if j.child.0 < rig.links.len()
+                && j.parent.0 < rig.links.len()
+                && parent_of[j.child.0].is_none()
+            {
+                let mut cur = Some(j.parent.0);
+                let mut creates_cycle = false;
+                while let Some(p) = cur {
+                    if p == j.child.0 {
+                        creates_cycle = true;
+                        break;
+                    }
+                    cur = parent_of[p];
+                }
+                if !creates_cycle {
+                    parent_of[j.child.0] = Some(j.parent.0);
+                }
             }
         }
     }
-
+    let extras_parent = if nested { &parent_of } else { &tree_parent };
     let mut link_children: Vec<Vec<usize>> = vec![Vec::new(); rig.links.len()];
 
     for (li, link) in rig.links.iter().enumerate() {
@@ -267,7 +287,7 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
             "rotation": rot_y,
             "scale": scl_y
         });
-        if let Some(p) = parent_of[li].and_then(|p| rig.links.get(p)) {
+        if let Some(p) = extras_parent[li].and_then(|p| rig.links.get(p)) {
             node["extras"] = json!({ "bonedry_parent": p.name });
         }
 
@@ -660,37 +680,60 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
                 let Some(&node_i) = link_node_idx.get(li) else {
                     continue;
                 };
-                let nf = c.times.len().min(tr.positions.len()).min(tr.rotations.len());
-                let mut t_vals: Vec<[f32; 3]> = Vec::with_capacity(nf);
-                let mut r_vals: Vec<[f32; 4]> = Vec::with_capacity(nf);
-                let mut prev_q: Option<Quat> = None;
-                for fi in 0..nf {
-                    let child_w =
-                        bonedry_core::Transform::from_pos_rot(tr.positions[fi], tr.rotations[fi]);
-                    let local_z = match parent_of.get(li).copied().flatten() {
-                        Some(pi) => {
-                            let parent_w = track_by_link
-                                .get(&pi)
-                                .and_then(|pt| {
-                                    Some(bonedry_core::Transform::from_pos_rot(
-                                        *pt.positions.get(fi)?,
-                                        *pt.rotations.get(fi)?,
-                                    ))
-                                })
-                                .unwrap_or_else(|| rig.links[pi].rest_world);
-                            parent_w.inverse_rigid().compose(&child_w)
+                let (t_vals, r_vals) = if nested {
+                    let nf = c.times.len().min(tr.positions.len()).min(tr.rotations.len());
+                    let mut t_vals: Vec<[f32; 3]> = Vec::with_capacity(nf);
+                    let mut r_vals: Vec<[f32; 4]> = Vec::with_capacity(nf);
+                    let mut prev_q: Option<Quat> = None;
+                    for fi in 0..nf {
+                        let child_w =
+                            bonedry_core::Transform::from_pos_rot(tr.positions[fi], tr.rotations[fi]);
+                        let local_z = match parent_of.get(li).copied().flatten() {
+                            Some(pi) => {
+                                let parent_w = track_by_link
+                                    .get(&pi)
+                                    .and_then(|pt| {
+                                        Some(bonedry_core::Transform::from_pos_rot(
+                                            *pt.positions.get(fi)?,
+                                            *pt.rotations.get(fi)?,
+                                        ))
+                                    })
+                                    .unwrap_or_else(|| rig.links[pi].rest_world);
+                                parent_w.inverse_rigid().compose(&child_w)
+                            }
+                            None => child_w,
+                        };
+                        let local_y = z_up_to_gltf_transform(&local_z);
+                        let mut qy = local_y.rot.normalize();
+                        if let Some(pq) = prev_q {
+                            qy = qy.align_hemisphere(pq);
                         }
-                        None => child_w,
-                    };
-                    let local_y = z_up_to_gltf_transform(&local_z);
-                    let mut qy = local_y.rot.normalize();
-                    if let Some(pq) = prev_q {
-                        qy = qy.align_hemisphere(pq);
+                        prev_q = Some(qy);
+                        t_vals.push(local_y.pos.to_f32_array());
+                        r_vals.push(qy.to_xyzw_f32());
                     }
-                    prev_q = Some(qy);
-                    t_vals.push(local_y.pos.to_f32_array());
-                    r_vals.push(qy.to_xyzw_f32());
-                }
+                    (t_vals, r_vals)
+                } else {
+                    let t_vals: Vec<[f32; 3]> = tr
+                        .positions
+                        .iter()
+                        .map(|&p| z_up_to_gltf_vec3(p).to_f32_array())
+                        .collect();
+                    let mut prev_q: Option<Quat> = None;
+                    let r_vals: Vec<[f32; 4]> = tr
+                        .rotations
+                        .iter()
+                        .map(|&q| {
+                            let mut qy = z_up_to_gltf_quat(q).normalize();
+                            if let Some(pq) = prev_q {
+                                qy = qy.align_hemisphere(pq);
+                            }
+                            prev_q = Some(qy);
+                            qy.to_xyzw_f32()
+                        })
+                        .collect();
+                    (t_vals, r_vals)
+                };
 
                 let t_acc = bin.push_vec3_f32(&t_vals, None, false);
                 let r_acc = bin.push_vec4_f32(&r_vals, None);
@@ -872,11 +915,16 @@ impl ExporterAddon for GlbExporter {
     }
 
     fn extensions(&self) -> &[&str] {
-        &[".glb"]
+        &[".glb", ".nested.glb"]
     }
 
     fn export(&self, ctx: &ExportContext<'_>) -> Result<Vec<ExportArtifact>, String> {
-        let bytes = export_glb_bytes(ctx.rig, ctx.clip)?;
+        let nested = ctx
+            .requested_path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".nested.glb");
+        let bytes = export_glb_impl(ctx.rig, ctx.clip, nested)?;
         Ok(vec![ExportArtifact {
             path: ctx.requested_path.clone(),
             bytes,
