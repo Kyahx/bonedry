@@ -81,13 +81,15 @@ pub fn side_and_flip(name: &str) -> Option<(Side, String)> {
     }
     if n > 5 {
         let lower = body.to_ascii_lowercase();
+        // Blender tests only the first match of each word: at the start or at the end.
         for (word, other, side) in [("right", "left", Side::Right), ("left", "right", Side::Left)] {
             let w = word.len();
-            if lower.starts_with(word) {
+            let at = lower.find(word);
+            if at == Some(0) {
                 let rep = match_case(other, &body[..w]);
                 return Some((side, format!("{rep}{}{number}", &body[w..])));
             }
-            if lower.ends_with(word) {
+            if at == Some(n - w) {
                 let rep = match_case(other, &body[n - w..]);
                 return Some((side, format!("{}{rep}{number}", &body[..n - w])));
             }
@@ -122,6 +124,8 @@ mod tests {
             ("hips", "hips"),
             ("f_index.01", "f_index.01"),
             ("ball", "ball"),
+            // Only the first "right" counts, and here it is in the middle: no flip (Blender).
+            ("brightright", "brightright"),
         ] {
             assert_eq!(flip_side_name(a), b, "{a}");
         }
