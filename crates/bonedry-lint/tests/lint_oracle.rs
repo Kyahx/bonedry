@@ -140,3 +140,54 @@ fn rotational_conservative_advancement_catches_midframe_tunneling_collision() {
     assert!(rep_clear.is_clean(), "unexpected collision on clear swing");
     assert!(rep_clear.format_compact().is_empty());
 }
+
+#[test]
+fn keyframe_joint_limit_clamps_report_structured_issues() {
+    use bonedry_core::{LintSeverity, RigGraph};
+    let mut rig = RigGraph::new("limits");
+    let a = rig.add_bone_world("upper_arm_L", None, Vec3::ZERO, Vec3::new(0.0, 0.3, 0.0), None);
+    rig.add_bone_world("forearm_L", Some(a), Vec3::new(0.0, 0.3, 0.0), Vec3::new(0.0, 0.6, 0.0), None);
+    let jname = rig.joints[0].name.clone();
+    let lint = |deg: f64| {
+        let mut clip = Clip::new("c", 1.0, 10.0, false);
+        clip.joint_limit_exceedances = vec![(jname.clone(), deg.to_radians())];
+        let cfg = LintConfig {
+            check_swept_collision: false,
+            ..LintConfig::default()
+        };
+        lint_rig_and_clip(&rig, Some(&clip), &cfg, &[])
+            .issues
+            .into_iter()
+            .filter(|i| i.code == "JOINT_LIMIT_VIOLATION")
+            .collect::<Vec<_>>()
+    };
+    assert!(lint(0.5).is_empty(), "sub-degree clamps stay silent");
+    let warn = lint(5.0);
+    assert_eq!(warn.len(), 1);
+    assert_eq!(warn[0].severity, LintSeverity::Warning);
+    assert_eq!(warn[0].links, vec!["upper_arm_L".to_string(), "forearm_L".to_string()]);
+    assert_eq!(lint(20.0)[0].severity, LintSeverity::Error);
+}
+
+#[test]
+fn unknown_keyframe_ease_is_a_lint_error() {
+    use bonedry_core::{LintSeverity, RigGraph};
+    let mut rig = RigGraph::new("e");
+    rig.add_bone_world("hips", None, Vec3::ZERO, Vec3::new(0.0, 0.0, 0.2), None);
+    let mut clip = Clip::new("c", 1.0, 10.0, false);
+    let cfg = LintConfig {
+        check_swept_collision: false,
+        ..LintConfig::default()
+    };
+    let codes = |c: &Clip| {
+        lint_rig_and_clip(&rig, Some(c), &cfg, &[])
+            .issues
+            .into_iter()
+            .filter(|i| i.code == "UNKNOWN_EASE")
+            .map(|i| i.severity)
+            .collect::<Vec<_>>()
+    };
+    assert!(codes(&clip).is_empty());
+    clip.unknown_eases = vec!["smooth".into()];
+    assert_eq!(codes(&clip), vec![LintSeverity::Error]);
+}
