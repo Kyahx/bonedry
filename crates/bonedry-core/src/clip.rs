@@ -62,6 +62,12 @@ pub struct Clip {
     pub facial: Option<FacialTrack>,
     pub max_loop_residual_m: f64,
     pub peak_joint_torques: Vec<(String, f64)>,
+    /// Largest overshoot (radians) per joint that a keyframe solve clamped to the joint's limits.
+    #[serde(default)]
+    pub joint_limit_exceedances: Vec<(String, f64)>,
+    /// Ease names a keyframe gave that are not `linear`, `cubic`, `smoothstep` or `sine` (eased as smoothstep).
+    #[serde(default)]
+    pub unknown_eases: Vec<String>,
 }
 
 impl Clip {
@@ -93,6 +99,8 @@ impl Clip {
             facial: None,
             max_loop_residual_m: 0.0,
             peak_joint_torques: Vec::new(),
+            joint_limit_exceedances: Vec::new(),
+            unknown_eases: Vec::new(),
         }
     }
 
