@@ -257,8 +257,10 @@ Sockets, Weapons & Cloth:
   cloth_sim(wind=(wx,wy,wz), gust=0.5, substeps=8, iterations=6, collide_body=true)
 
 Skeleton Anatomy:
-  bone("upper_arm_L", ..., range_x=(lo,hi), range_y=(lo,hi), range_z=(lo,hi), cone=deg, twist=(lo,hi))
-  mirror_bones(from="_L", to="_R") | contact_exclude("hand_L", subtree=true) | animate(...) | bake_twist_bones(limb="forearm_L")
+  bone("upper_arm_L", ..., swing=deg, twist=(lo,hi))   // ball-joint limits, as joint(type="ball")
+  mirror_bones(from="_L", to="_R")   // sides by Blender rules: _L .L -L L_ left
+  contact_exclude("hand_L", subtree=true) | animate(...) | bake_twist_bones(limb="forearm_L")
+  .nested.glb   // link nodes nested along the joint tree (default .glb is flat)
 
 Combat, Layering, Traversal & Cleanliness:
   idle_breathe(amp=1.0) | run_cycle(speed=3.2, stride=1.25) | swing_attack(arm="right"|"left", damage=30, radius=0.24)

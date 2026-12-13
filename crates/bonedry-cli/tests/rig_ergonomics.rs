@@ -1,9 +1,9 @@
-//! Skeleton ergonomics: bone limit keywords, `mirror_bones`, `contact_exclude(subtree=)`,
-//! `equip(bone=, keep_world=)`, clip-stage `bake_twist_bones` and the nested glTF joint hierarchy.
+//! Skeleton ergonomics: bone `swing=`/`twist=`, `mirror_bones`, `contact_exclude(subtree=)`,
+//! `equip(bone=, keep_world=)`, clip-stage `bake_twist_bones` and the opt-in `.nested.glb` hierarchy.
 
 use bonedry_cli::BoneDryEngine;
 use bonedry_core::{JointKind, RigGraph, Transform, Vec3};
-use bonedry_export::export_glb_bytes;
+use bonedry_export::{export_glb_bytes, export_glb_bytes_nested};
 use serde_json::Value;
 
 const ARM: &str = r#"
@@ -12,7 +12,7 @@ rig = skeleton("arm_demo")
   | bone("hips", head=(0, 0, 0.9), tail=(0, 0, 1.1))
   | bone("upper_chest", parent="hips", head=(0, 0, 1.1), tail=(0, 0, 1.4))
   | bone("shoulder_L", parent="upper_chest", head=(0, 0.08, 1.4), tail=(0, 0.20, 1.4))
-  | bone("upper_arm_L", parent="shoulder_L", head=(0, 0.20, 1.4), tail=(0, 0.42, 1.25), cone=95, twist=(-80, 80), range_x=(-60, 40))
+  | bone("upper_arm_L", parent="shoulder_L", head=(0, 0.20, 1.4), tail=(0, 0.42, 1.25), swing=95, twist=(-80, 80))
   | bone("forearm_L", parent="upper_arm_L", head=(0, 0.42, 1.25), tail=(0.05, 0.56, 1.0), twist=(-85, 85))
   | bone("hand_L", parent="forearm_L", head=(0.05, 0.56, 1.0), tail=(0.08, 0.62, 0.92))
   | bone("index_01_L", parent="hand_L", head=(0.09, 0.63, 0.88), tail=(0.11, 0.65, 0.84))
@@ -27,7 +27,7 @@ fn rig_of(engine: &BoneDryEngine) -> RigGraph {
     engine.store.current.rig.as_deref().expect("rig committed").clone()
 }
 
-fn joint_limits(rig: &RigGraph, bone: &str) -> (Option<f64>, Option<(f64, f64)>, Option<[(f64, f64); 3]>) {
+fn joint_limits(rig: &RigGraph, bone: &str) -> (Option<f64>, Option<(f64, f64)>) {
     let id = rig.link_id(bone).unwrap();
     let j = rig.joints.iter().find(|j| j.child == id && !j.is_loop_closure).unwrap();
     let JointKind::Ball { swing_limit, twist_limit } = j.kind else {
@@ -36,7 +36,6 @@ fn joint_limits(rig: &RigGraph, bone: &str) -> (Option<f64>, Option<(f64, f64)>,
     (
         swing_limit.map(f64::to_degrees),
         twist_limit.map(|(a, b)| (a.to_degrees(), b.to_degrees())),
-        j.euler_limits_rad.map(|r| r.map(|(a, b)| (a.to_degrees(), b.to_degrees()))),
     )
 }
 
@@ -64,44 +63,59 @@ clip = rig | animate(name="twist_wave", duration=1.0, fps=10, loop=true)
 }
 
 #[test]
-fn bone_limit_keywords_set_ball_and_euler_limits() {
+fn bone_swing_twist_match_ball_joint_keywords() {
     let rig = rig_of(&eval(ARM).unwrap());
-    let (cone, twist, euler) = joint_limits(&rig, "upper_arm_L");
-    assert!((cone.unwrap() - 95.0).abs() < 1e-9);
-    assert_eq!(twist.map(|(a, b)| (a.round(), b.round())), Some((-80.0, 80.0)));
-    let e = euler.unwrap();
-    assert!((e[0].0 + 60.0).abs() < 1e-9 && (e[0].1 - 40.0).abs() < 1e-9);
-    // Unset axes stay free.
-    assert!((e[1].0 + 180.0).abs() < 1e-9 && (e[2].1 - 180.0).abs() < 1e-9);
-    let (cone, twist, euler) = joint_limits(&rig, "forearm_L");
-    assert!(cone.is_none() && euler.is_none());
-    assert!((twist.unwrap().1 - 85.0).abs() < 1e-9);
+    let (swing, twist) = joint_limits(&rig, "upper_arm_L");
+    assert!((swing.unwrap() - 95.0).abs() < 1e-9);
+    let t = twist.unwrap();
+    assert!((t.0 + 80.0).abs() < 1e-9 && (t.1 - 80.0).abs() < 1e-9);
+    let (swing, twist) = joint_limits(&rig, "forearm_L");
+    assert!(swing.is_none() && (twist.unwrap().1 - 85.0).abs() < 1e-9);
     // No keyword, no limit: old scripts are unchanged.
-    assert_eq!(joint_limits(&rig, "hand_L"), (None, None, None));
+    assert_eq!(joint_limits(&rig, "hand_L"), (None, None));
 
-    let err = eval(r#"rig = skeleton("s") | bone("root", head=(0,0,0), tail=(0,0,1), cone=30)"#).err().unwrap();
+    // Same values as joint(type="ball", swing=, twist=) on an equivalent joint.
+    let j = rig_of(
+        &eval(
+            r#"rig = skeleton("s") | bone("a", head=(0,0,0), tail=(0,0,1)) | bone("b", parent="a", head=(0,0,1), tail=(0,0,2))
+  | joint("jb", parent="a", child="b", type="ball", anchor=(0,0,1), swing=95, twist=(-80, 80))"#,
+        )
+        .unwrap(),
+    );
+    let jb = j.joints.iter().find(|x| x.name == "jb").unwrap();
+    let JointKind::Ball { swing_limit, twist_limit } = jb.kind else { panic!() };
+    let up = rig.joints.iter().find(|x| x.name == "j_upper_arm_L").unwrap();
+    let JointKind::Ball { swing_limit: s2, twist_limit: t2 } = up.kind else { panic!() };
+    assert_eq!((swing_limit, twist_limit), (s2, t2));
+
+    let err = eval(r#"rig = skeleton("s") | bone("root", head=(0,0,0), tail=(0,0,1), swing=30)"#).err().unwrap();
     assert!(err.contains("parent joint"), "{err}");
 }
 
 #[test]
-fn mirror_bones_by_suffix_only() {
+fn mirror_bones_uses_blender_side_names() {
     let rig = rig_of(&eval(&format!("{ARM}  | mirror_bones(from=\"_L\", to=\"_R\")\n")).unwrap());
     assert_eq!(rig.links.len(), 12);
     let (h, t) = rig.bone_segment_world(rig.link_id("forearm_R").unwrap());
     assert!((h.y + 0.42).abs() < 1e-9 && (t.y + 0.56).abs() < 1e-9 && (t.x - 0.05).abs() < 1e-9);
-    // Limits are mirrored: twist (lo, hi) -> (-hi, -lo), X range likewise.
-    let (cone, twist, euler) = joint_limits(&rig, "upper_arm_R");
-    assert!((cone.unwrap() - 95.0).abs() < 1e-9);
-    assert_eq!(twist.map(|(a, b)| (a.round(), b.round())), Some((-80.0, 80.0)));
-    let e = euler.unwrap();
-    assert!((e[0].0 + 40.0).abs() < 1e-9 && (e[0].1 - 60.0).abs() < 1e-9);
-    // Defaults are `_L` -> `_R`.
+    // Twist (lo, hi) -> (-hi, -lo); swing is kept.
+    let (swing, twist) = joint_limits(&rig, "upper_arm_R");
+    assert!((swing.unwrap() - 95.0).abs() < 1e-9);
+    assert!((twist.unwrap().0 + 80.0).abs() < 1e-9);
+    // Defaults are left -> right; any separator spelling of the side works.
     assert_eq!(rig_of(&eval(&format!("{ARM}  | mirror_bones()\n")).unwrap()).links.len(), 12);
+    let blender = ARM.replace("_L\"", ".L\"");
+    let rig = rig_of(&eval(&format!("{blender}  | mirror_bones(from=\".L\", to=\".R\")\n")).unwrap());
+    assert!(rig.link_id("index_01.R").is_some());
+    let rig = rig_of(&eval(&format!("{blender}  | mirror_bones(from=\"left\", to=\"right\")\n")).unwrap());
+    assert_eq!(rig.links.len(), 12);
 
-    let err = eval(&format!("{ARM}  | mirror_bones(from=\"left\", to=\"right\")\n")).err().unwrap();
-    assert!(err.contains("no bone name ends in 'left'"), "{err}");
-    let err = eval(&format!("{ARM}  | mirror_bones(from=\"_L\", to=\"_L\")\n")).err().unwrap();
-    assert!(err.contains("must differ"), "{err}");
+    let err = eval(&format!("{ARM}  | mirror_bones(from=\"_R\", to=\"_L\")\n")).err().unwrap();
+    assert!(err.contains("no bone is on side '_R'"), "{err}");
+    let err = eval(&format!("{ARM}  | mirror_bones(from=\"_L\", to=\".L\")\n")).err().unwrap();
+    assert!(err.contains("opposite sides"), "{err}");
+    let err = eval(&format!("{ARM}  | mirror_bones(from=\"_X\")\n")).err().unwrap();
+    assert!(err.contains("is not a side"), "{err}");
 }
 
 #[test]
@@ -149,6 +163,12 @@ props = assembly() | part_box("lamp", size=(0.04, 0.02, 0.06), at=(0.08, 0.62, 0
 
     let err = eval(&script.replace("bone=\"hand_L\"", "bone=\"hand_L\", socket=\"s\"")).err().unwrap();
     assert!(err.contains("not both"), "{err}");
+    let twice = script.replace(
+        "props = assembly()",
+        "other = assembly() | part_box(\"lamp\", size=(0.1, 0.1, 0.1))\nprops = assembly()",
+    );
+    let err = eval(&twice).err().unwrap();
+    assert!(err.contains("2 loaded parts have this name"), "{err}");
     let err = eval(&format!("{ARM}  | equip(\"sword\", bone=\"hand_L\", keep_world=true)\n")).err().unwrap();
     assert!(err.contains("needs a part loaded"), "{err}");
     // Presets on a bone still work; the socket path is unchanged.
@@ -182,9 +202,15 @@ fn glb_json(bytes: &[u8]) -> Value {
 }
 
 #[test]
-fn glb_nests_joints_with_local_rest_transforms() {
+fn glb_is_flat_by_default_and_nests_on_request() {
     let rig = rig_of(&eval(ARM).unwrap());
-    let g = glb_json(&export_glb_bytes(&rig, None).unwrap());
+    let flat = glb_json(&export_glb_bytes(&rig, None).unwrap());
+    let fnodes = flat["nodes"].as_array().unwrap();
+    assert_eq!(fnodes[0]["children"].as_array().unwrap().len(), rig.links.len());
+    let hand = fnodes.iter().find(|x| x["name"] == "hand_L").unwrap();
+    assert_eq!(hand["extras"]["bonedry_parent"], "forearm_L");
+
+    let g = glb_json(&export_glb_bytes_nested(&rig, None).unwrap());
     let nodes = g["nodes"].as_array().unwrap();
     let by_name = |n: &str| nodes.iter().position(|x| x["name"] == n).unwrap();
     let parent_of = |i: usize| {
@@ -200,4 +226,12 @@ fn glb_nests_joints_with_local_rest_transforms() {
     let t: Vec<f64> = nodes[hand]["translation"].as_array().unwrap().iter().map(|v| v.as_f64().unwrap()).collect();
     let len = (Vec3::new(0.05, 0.56, 1.0) - Vec3::new(0.0, 0.42, 1.25)).length();
     assert!((t[0].abs() + t[2].abs()) < 1e-5 && (t[1] - len).abs() < 1e-5, "{t:?}");
+
+    // The `.nested.glb` suffix picks the nested form from `--out` / `export(out=[...])`.
+    let mut engine = BoneDryEngine::new();
+    engine.memory_only = true;
+    engine.eval_script(ARM, false, &["arm.nested.glb".into(), "arm.glb".into()], None).unwrap();
+    let outs: Vec<Value> = engine.captured_outputs.iter().map(|a| glb_json(&a.bytes)).collect();
+    assert_eq!(outs[0]["nodes"], g["nodes"]);
+    assert_eq!(outs[1]["nodes"], flat["nodes"]);
 }

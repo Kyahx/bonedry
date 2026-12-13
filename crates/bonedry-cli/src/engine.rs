@@ -13,6 +13,7 @@ use bonedry_core::{
     PistonSpec, Quat, Rig2D, RigGraph, SceneDomain, SkinBinding, Socket3D, TendonSpec, Transform,
     TriMesh, TxStore, Vec3,
 };
+use bonedry_core::side::{parse_side, Side};
 use bonedry_export::{
     import_bvh_str, import_glb_animated_bytes, import_glb_bytes, AddonRegistry, BvhImportOptions,
 };
@@ -940,36 +941,38 @@ impl BoneDryEngine {
                 let tag = get_kw(&call.args, "tag")
                     .map(|v| v.as_str().map(|s| s.to_string()))
                     .transpose()?;
-                let range = |key: &str| get_kw(&call.args, key).map(|v| v.as_pair_f64()).transpose();
-                let (rx, ry, rz) = (range("range_x")?, range("range_y")?, range("range_z")?);
-                let euler = (rx.is_some() || ry.is_some() || rz.is_some()).then(|| {
-                    let free = (-180.0, 180.0);
-                    [rx.unwrap_or(free), ry.unwrap_or(free), rz.unwrap_or(free)]
-                });
-                let cone = get_kw(&call.args, "cone").map(|v| v.as_f64()).transpose()?;
-                let twist = range("twist")?;
+                // Same limit keywords and units as `joint(type="ball", swing=, twist=)`.
+                let swing = get_kw(&call.args, "swing")
+                    .map(|v| v.as_f64())
+                    .transpose()?
+                    .map(|d| d.to_radians());
+                let twist = get_kw(&call.args, "twist")
+                    .map(|v| v.as_pair_f64())
+                    .transpose()?
+                    .map(|(lo, hi)| (lo.to_radians(), hi.to_radians()));
                 let id = rig.add_bone_world(bname, parent, head, tail, tag);
-                if euler.is_some() || cone.is_some() || twist.is_some() {
-                    rig.set_bone_limits(id, euler, cone, twist)?;
+                if swing.is_some() || twist.is_some() {
+                    rig.set_bone_limits(id, swing, twist)?;
                 }
                 Ok(RuntimeVal::Rig(rig))
             }
             "mirror_bones" => {
                 let mut rig = expect_rig(input, "mirror_bones()")?;
-                let side = |key: &str, default: &'static str| -> Result<String, String> {
+                // Sides follow Blender's naming rules (`_L`, `.L`, `-L`, ` L`, `L_`, `left`), see `side.rs`.
+                let side = |key: &str, default: &'static str| -> Result<(String, Side), String> {
                     let v = get_kw(&call.args, key).map(|v| v.as_str()).transpose()?.unwrap_or(default);
-                    if v.is_empty() {
-                        return Err(format!("mirror_bones(): {key}= must be a side suffix such as \"_L\""));
-                    }
-                    Ok(v.to_string())
+                    let s = parse_side(v).ok_or_else(|| {
+                        format!("mirror_bones(): {key}=\"{v}\" is not a side such as \"_L\", \".R\" or \"left\"")
+                    })?;
+                    Ok((v.to_string(), s))
                 };
-                let (from, to) = (side("from", "_L")?, side("to", "_R")?);
+                let ((from_tag, from), (_, to)) = (side("from", "_L")?, side("to", "_R")?);
                 if from == to {
-                    return Err("mirror_bones(): from= and to= must differ".into());
+                    return Err("mirror_bones(): from= and to= must be opposite sides".into());
                 }
-                let (matched, _) = rig.mirror_bones(&from, &to);
+                let (matched, _) = rig.mirror_bones(from);
                 if matched == 0 {
-                    return Err(format!("mirror_bones(): no bone name ends in '{from}'"));
+                    return Err(format!("mirror_bones(): no bone is on side '{from_tag}'"));
                 }
                 Ok(RuntimeVal::Rig(rig))
             }
@@ -1228,6 +1231,26 @@ impl BoneDryEngine {
 
                 // Check custom assembly/loaded .glb part first, then fall back to procedural weapon presets
                 // The part's world placement is known only for parts in an assembly of this script.
+                if on_bone.is_some() {
+                    // The same part may sit in several variables (`b = a | part_box(...)`); only
+                    // different meshes under one name are ambiguous.
+                    let mut found: Vec<&Arc<TriMesh>> = Vec::new();
+                    for v in env.values() {
+                        if let RuntimeVal::Assembly(parts) = v {
+                            for ap in parts.iter().filter(|ap| ap.part.name == preset) {
+                                if !found.iter().any(|m| Arc::ptr_eq(m, &ap.part.mesh)) {
+                                    found.push(&ap.part.mesh);
+                                }
+                            }
+                        }
+                    }
+                    if found.len() > 1 {
+                        return Err(format!(
+                            "equip(\"{preset}\"): {} loaded parts have this name",
+                            found.len()
+                        ));
+                    }
+                }
                 let custom_mesh: Option<(Arc<TriMesh>, Option<Transform>)> = env
                     .values()
                     .find_map(|v| match v {
