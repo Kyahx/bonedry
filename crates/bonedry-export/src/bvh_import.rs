@@ -507,6 +507,7 @@ pub fn import_bvh_str(
                 armature: 0.01,
                 max_torque: None,
                 is_loop_closure: false,
+                euler_limits_rad: None,
             });
         }
     }
