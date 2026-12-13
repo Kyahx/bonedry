@@ -444,6 +444,10 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
             "rotation": rot_y,
             "scale": scl_y
         });
+        // Upstream's metadata for external graders, kept alongside the nested hierarchy.
+        if let Some(p) = parent_of[li].and_then(|p| rig.links.get(p)) {
+            node["extras"] = json!({ "bonedry_parent": p.name });
+        }
 
         if let Some(ref mesh) = link.mesh {
             let mat_idx = emit_material(&mut bin, &mut materials, &mut images, &mut textures, &mesh.material);
@@ -960,7 +964,7 @@ pub fn export_glb_bytes(rig: &RigGraph, clip: Option<&Clip>) -> Result<Vec<u8>, 
     let mut gltf = json!({
         "asset": {
             "version": "2.0",
-            "generator": "BoneDry 0.1.0"
+            "generator": concat!("BoneDry ", env!("CARGO_PKG_VERSION"))
         },
         "scene": 0,
         "scenes": [{ "name": rig.name, "nodes": [0] }],
