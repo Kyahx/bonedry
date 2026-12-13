@@ -109,6 +109,7 @@ pub const OPERATOR_NAMES: &[&str] = &[
     "loop_pin",
     "loop_pin_2d",
     "loop_weld",
+    "mirror_bones",
     "mirror_clip",
     "pack_clips",
     "pair_scene",
@@ -250,9 +251,14 @@ pub const SPEC_GAMEDEV: &str = r#"# BoneDry-Pipe Gamedev Reference (3D & 2D poly
 Sockets, Weapons & Cloth:
   socket("weapon_R", parent="forearm_R", at=(x,y,z), rot=(rx,ry,rz))
   equip("sword"|"greatsword"|"axe"|"staff"|"shield"|"rifle"|"<custom_part>", socket="weapon_R", scale=1.0)
+  equip("<custom_part>", bone="head", keep_world=true)   // no socket; keep_world keeps the loaded part's world pose
   cloth_cape("cape", attach="chest", width_top=0.38, width_bottom=0.66, length=0.90, cols=6, rows=8, color=(r,g,b))
   cloth_skirt(...) | cloth_panel(...) | cloth_hair("hair", attach="head", width=0.14, length=0.40, cols=3, rows=6)
   cloth_sim(wind=(wx,wy,wz), gust=0.5, substeps=8, iterations=6, collide_body=true)
+
+Skeleton Anatomy:
+  bone("upper_arm_L", ..., range_x=(lo,hi), range_y=(lo,hi), range_z=(lo,hi), cone=deg, twist=(lo,hi))
+  mirror_bones(from="_L", to="_R") | contact_exclude("hand_L", subtree=true) | animate(...) | bake_twist_bones(limb="forearm_L")
 
 Combat, Layering, Traversal & Cleanliness:
   idle_breathe(amp=1.0) | run_cycle(speed=3.2, stride=1.25) | swing_attack(arm="right"|"left", damage=30, radius=0.24)

@@ -940,7 +940,37 @@ impl BoneDryEngine {
                 let tag = get_kw(&call.args, "tag")
                     .map(|v| v.as_str().map(|s| s.to_string()))
                     .transpose()?;
-                rig.add_bone_world(bname, parent, head, tail, tag);
+                let range = |key: &str| get_kw(&call.args, key).map(|v| v.as_pair_f64()).transpose();
+                let (rx, ry, rz) = (range("range_x")?, range("range_y")?, range("range_z")?);
+                let euler = (rx.is_some() || ry.is_some() || rz.is_some()).then(|| {
+                    let free = (-180.0, 180.0);
+                    [rx.unwrap_or(free), ry.unwrap_or(free), rz.unwrap_or(free)]
+                });
+                let cone = get_kw(&call.args, "cone").map(|v| v.as_f64()).transpose()?;
+                let twist = range("twist")?;
+                let id = rig.add_bone_world(bname, parent, head, tail, tag);
+                if euler.is_some() || cone.is_some() || twist.is_some() {
+                    rig.set_bone_limits(id, euler, cone, twist)?;
+                }
+                Ok(RuntimeVal::Rig(rig))
+            }
+            "mirror_bones" => {
+                let mut rig = expect_rig(input, "mirror_bones()")?;
+                let side = |key: &str, default: &'static str| -> Result<String, String> {
+                    let v = get_kw(&call.args, key).map(|v| v.as_str()).transpose()?.unwrap_or(default);
+                    if v.is_empty() {
+                        return Err(format!("mirror_bones(): {key}= must be a side suffix such as \"_L\""));
+                    }
+                    Ok(v.to_string())
+                };
+                let (from, to) = (side("from", "_L")?, side("to", "_R")?);
+                if from == to {
+                    return Err("mirror_bones(): from= and to= must differ".into());
+                }
+                let (matched, _) = rig.mirror_bones(&from, &to);
+                if matched == 0 {
+                    return Err(format!("mirror_bones(): no bone name ends in '{from}'"));
+                }
                 Ok(RuntimeVal::Rig(rig))
             }
             "humanoid_balance_rig" => {
@@ -1162,9 +1192,21 @@ impl BoneDryEngine {
                     .map(|r| Quat::from_euler_xyz(r.x.to_radians(), r.y.to_radians(), r.z.to_radians()))
                     .unwrap_or(Quat::IDENTITY);
 
-                let (parent, base_off, base_rot) = if let Some(s) =
-                    rig.sockets.iter().find(|s| s.name == sock_name)
-                {
+                // `bone=` mounts the prop straight on a bone, with no socket.
+                let on_bone = get_kw(&call.args, "bone").map(|v| v.as_str()).transpose()?;
+                let keep_world = get_kw(&call.args, "keep_world")
+                    .map(|v| v.as_bool())
+                    .transpose()?
+                    .unwrap_or(false);
+                let (parent, base_off, base_rot) = if let Some(bname) = on_bone {
+                    if get_kw(&call.args, "socket").is_some() {
+                        return Err("equip(): give socket= or bone=, not both".into());
+                    }
+                    let lid = rig
+                        .link_id(bname)
+                        .ok_or_else(|| format!("equip(): unknown bone '{bname}'"))?;
+                    (lid, Vec3::ZERO, Quat::IDENTITY)
+                } else if let Some(s) = rig.sockets.iter().find(|s| s.name == sock_name) {
                     (s.parent, s.local_offset, s.local_rot)
                 } else {
                     let parent_id = rig
@@ -1185,23 +1227,36 @@ impl BoneDryEngine {
                 };
 
                 // Check custom assembly/loaded .glb part first, then fall back to procedural weapon presets
-                let custom_mesh: Option<Arc<TriMesh>> = env
+                // The part's world placement is known only for parts in an assembly of this script.
+                let custom_mesh: Option<(Arc<TriMesh>, Option<Transform>)> = env
                     .values()
                     .find_map(|v| match v {
                         RuntimeVal::Assembly(parts) => parts
                             .iter()
                             .find(|ap| ap.part.name == preset)
-                            .map(|ap| Arc::clone(&ap.part.mesh)),
+                            .map(|ap| (Arc::clone(&ap.part.mesh), Some(ap.part.rest_world))),
                         _ => None,
                     })
-                    .or_else(|| self.store.current.parts.get(preset).cloned());
+                    .or_else(|| self.store.current.parts.get(preset).map(|m| (Arc::clone(m), None)));
+                if keep_world && !matches!(custom_mesh, Some((_, Some(_)))) {
+                    return Err(format!(
+                        "equip(\"{preset}\", keep_world=true): needs a part loaded in an assembly"
+                    ));
+                }
 
-                let (mesh, base_local, tip_local, offhand_grip_local) = if let Some(cm) = custom_mesh {
+                let (mesh, base_local, tip_local, offhand_grip_local) = if let Some((cm, part_world)) = custom_mesh {
                     let mut m = (*cm).clone();
                     if (scale - 1.0).abs() > 1e-4 {
                         for p in &mut m.positions {
                             *p = *p * scale;
                         }
+                    }
+                    // keep_world: bake the part's rest pose into the mount frame, so it stays where it was loaded.
+                    if let (true, Some(pw)) = (keep_world, part_world) {
+                        let mount = rig.links[parent.0]
+                            .rest_world
+                            .compose(&Transform::from_pos_rot(base_off, base_rot));
+                        m = m.transformed(&mount.inverse_rigid().compose(&pw));
                     }
                     if let Some(c) = col_rgb {
                         m.material.base_color = [c[0], c[1], c[2], 1.0];
@@ -1429,20 +1484,56 @@ impl BoneDryEngine {
                 Ok(RuntimeVal::Rig(rig))
             }
             "bake_twist_bones" => {
-                let mut rig = expect_rig(input, "bake_twist_bones()")?;
                 let limb_name = get_kw(&call.args, "limb")
                     .or_else(|| get_pos_or_kw(&call.args, 0, "limb"))
                     .ok_or("bake_twist_bones() requires limb name")?
-                    .as_str()?;
-                let limb_link = rig
-                    .link_id(limb_name)
-                    .ok_or_else(|| format!("unknown limb '{limb_name}'"))?;
+                    .as_str()?
+                    .to_string();
                 let count = get_kw(&call.args, "count")
                     .map(|v| v.as_f64())
                     .transpose()?
                     .unwrap_or(2.0) as usize;
-                bake_twist_bones(&mut rig, None, &TwistBakeSpec { limb_link, count })?;
-                Ok(RuntimeVal::Rig(rig))
+                match input {
+                    RuntimeVal::Rig(mut rig) => {
+                        let limb_link = rig
+                            .link_id(&limb_name)
+                            .ok_or_else(|| format!("unknown limb '{limb_name}'"))?;
+                        bake_twist_bones(&mut rig, None, &TwistBakeSpec { limb_link, count })?;
+                        Ok(RuntimeVal::Rig(rig))
+                    }
+                    // After `animate`: bake the clip first, then add twist bones and their tracks to it.
+                    RuntimeVal::ClipBuilder { .. } => {
+                        let RuntimeVal::ClipBuilder {
+                            mut rig,
+                            name,
+                            duration,
+                            fps,
+                            looped,
+                            actuates,
+                            clip,
+                            lint_cfg: lc,
+                        } = self.finalize_val(input)
+                        else {
+                            unreachable!("finalize_val keeps the ClipBuilder variant");
+                        };
+                        let limb_link = rig
+                            .link_id(&limb_name)
+                            .ok_or_else(|| format!("unknown limb '{limb_name}'"))?;
+                        let mut c = clip.unwrap_or_else(|| Clip::new(&name, duration, fps, looped));
+                        bake_twist_bones(&mut rig, Some(&mut c), &TwistBakeSpec { limb_link, count })?;
+                        Ok(RuntimeVal::ClipBuilder {
+                            rig,
+                            name,
+                            duration,
+                            fps,
+                            looped,
+                            actuates,
+                            clip: Some(c),
+                            lint_cfg: lc,
+                        })
+                    }
+                    _ => Err("bake_twist_bones() expects a rig or an animated clip".into()),
+                }
             }
             "rig_from_parts" => {
                 let aparts = match input {
@@ -1788,6 +1879,15 @@ impl BoneDryEngine {
                 let a = get_pos_or_kw(&call.args, 0, "a")
                     .ok_or("contact_exclude() expects 2 link names")?
                     .as_str()?;
+                let subtree = get_kw(&call.args, "subtree").map(|v| v.as_bool()).transpose()?.unwrap_or(false);
+                if subtree {
+                    if get_pos_or_kw(&call.args, 1, "b").is_some() {
+                        return Err("contact_exclude(\"root\", subtree=true) takes one link name".into());
+                    }
+                    let root = rig.link_id(a).ok_or_else(|| format!("unknown link '{a}'"))?;
+                    rig.exclude_subtree_collisions(root);
+                    return Ok(RuntimeVal::Rig(rig));
+                }
                 let b = get_pos_or_kw(&call.args, 1, "b")
                     .ok_or("contact_exclude() expects 2 link names")?
                     .as_str()?;
